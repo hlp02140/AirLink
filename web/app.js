@@ -39,6 +39,9 @@ const appState = {
     sortBy: 'mtime', // mtime | name | size
     hideDotFiles: true,
     highlightPath: '',
+    selectMode: false,
+    selectedPaths: new Set(),
+    pushTargetId: '',
   },
   pickerMode: 'transfer',
   lightbox: null, // { list, index, zoomed }
@@ -523,6 +526,16 @@ function connectSse() {
   eventSource.addEventListener('state_changed', () => {
     loadLocalState().catch(() => {});
   });
+  eventSource.onerror = () => {
+    try { eventSource.close(); } catch {}
+    eventSource = null;
+    setTimeout(() => {
+      if (appState.isLocalHost) {
+        connectSse();
+        loadLocalState().catch(() => {});
+      }
+    }, 2500);
+  };
 }
 
 async function initRemoteBrowserMode(info) {
@@ -748,6 +761,19 @@ function bindStaticListeners() {
   };
   window.addEventListener('resize', updateResponsiveControls);
   updateResponsiveControls();
+
+  // Auto-sync live queue, transfer history & permissions whenever app returns to foreground
+  const refreshOnResume = () => {
+    if (!appState.isLocalHost) return;
+    loadLocalState().catch(() => {});
+    if (appState.activeTab === 'files') {
+      loadRemoteFileList().catch(() => {});
+    }
+  };
+  window.__airlinkOnResume = refreshOnResume;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refreshOnResume();
+  });
 }
 
 function closeMobileDrawer() {
@@ -776,6 +802,9 @@ function switchTab(tab, recordHistory = true) {
     loadRemoteFileRoots();
   } else {
     renderCurrentView();
+    if (appState.isLocalHost && (tab === 'transfer' || tab === 'history')) {
+      loadLocalState().catch(() => {});
+    }
   }
 }
 
@@ -809,7 +838,7 @@ function renderChrome() {
     document.getElementById('selfNameDisplay').textContent = self.deviceName;
     document.getElementById('selfIpDisplay').textContent = `${network.preferredIp}:${self.port}`;
     const brandSub = document.getElementById('brandSub');
-    if (brandSub) brandSub.textContent = `原样无损 · v${self.version || '1.3.0'}`;
+    if (brandSub) brandSub.textContent = `原样无损 · v${self.version || '1.4.0'}`;
     const badge = document.getElementById('selfPermBadge');
     badge.textContent = self.allowWrite ? '允许修改' : '仅只读';
     badge.className = `pill ${self.allowWrite ? 'pill-success' : 'pill-warning'}`;
@@ -1110,23 +1139,23 @@ async function openLocalReceiveInApp(highlightRelPath = '') {
 }
 
 async function openLocationForItem({ isLocal = false, transferId = '', savedPath = '', target = null, rootId = 'receive', relPath = '' }) {
-  const isWin = appState.local?.self?.platform === 'windows';
   if (isLocal && appState.isLocalHost) {
-    if (isWin) {
-      try {
-        await apiJson('/api/v1/local/system/open-folder', {
-          method: 'POST',
-          body: JSON.stringify({ path: savedPath, transferId, rootId, relPath, selectFile: true }),
-        });
-        showToast('已在资源管理器中定位该文件', 'success');
+    try {
+      const res = await apiJson('/api/v1/local/system/open-folder', {
+        method: 'POST',
+        body: JSON.stringify({ path: savedPath, transferId, rootId, relPath, selectFile: true }),
+      });
+      if (res.ok) {
+        const isWin = appState.local?.self?.platform === 'windows';
+        showToast(isWin ? '已在资源管理器中定位该文件' : `已打开系统文件管理：${res.path || ''}`, 'success');
         return;
-      } catch (err) {
-        showToast(err.message, 'error');
       }
+      showToast(`未能调起系统文件管理器，文件位于：${res.path || savedPath || appState.local?.self?.receiveDir}`, 'info');
+      return;
+    } catch (err) {
+      showToast(err.message, 'error');
+      return;
     }
-    // On Android (or fallback), try system folder open and/or jump straight into built-in local file manager highlighting the item
-    await openLocalReceiveInApp(relPath || '');
-    return;
   }
 
   // Remote peer file -> jump straight to that folder in 无线文件 & highlight the row
@@ -1149,29 +1178,156 @@ async function openLocationForItem({ isLocal = false, transferId = '', savedPath
 
 async function openSystemFolder(folderPath = '') {
   if (!appState.isLocalHost) return;
-  const isWin = appState.local?.self?.platform === 'windows';
-  if (isWin) {
-    try {
-      await apiJson('/api/v1/local/system/open-folder', {
-        method: 'POST',
-        body: JSON.stringify({ path: folderPath || appState.local.self.receiveDir, selectFile: false }),
-      });
-      return;
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  }
-  // On Android: try native Files app first; if ROM blocks it, jump seamlessly into built-in local Receive folder
   try {
     const res = await apiJson('/api/v1/local/system/open-folder', {
       method: 'POST',
-      body: JSON.stringify({ path: folderPath || appState.local.self.receiveDir }),
+      body: JSON.stringify({ path: folderPath || appState.local.self.receiveDir, selectFile: false }),
     });
-    if (res.ok) return;
-  } catch {
-    // fallback below
+    if (res.ok) {
+      if (appState.local?.self?.platform === 'android') {
+        showToast(`已打开系统文件管理：${res.path || ''}`, 'success');
+      }
+      return;
+    }
+    showToast(`未能调起系统文件管理器，目录路径：${res.path || folderPath}`, 'info');
+  } catch (err) {
+    showToast(err.message, 'error');
   }
-  await openLocalReceiveInApp('');
+}
+
+function getPairedPushTargets() {
+  return getMergedPeers().filter((p) => p.paired && !p.isSelf);
+}
+
+function getSelectedPushTarget() {
+  const paired = getPairedPushTargets();
+  if (paired.length === 0) return null;
+  if (appState.fm.pushTargetId) {
+    const found = paired.find((p) => p.deviceId === appState.fm.pushTargetId);
+    if (found) return found;
+  }
+  return paired.find((p) => p.online) || paired[0];
+}
+
+async function pushLocalPathsToPeer(rootId, relPaths, targetPeer = null) {
+  const dest = targetPeer || getSelectedPushTarget();
+  if (!dest) {
+    showToast('暂无已配对的目标设备，请先与电脑或另一台手机完成配对', 'error');
+    return;
+  }
+  const cleanPaths = (relPaths || []).filter(Boolean);
+  if (cleanPaths.length === 0) {
+    showToast('请先勾选至少一个文件或文件夹', 'error');
+    return;
+  }
+  showToast(`正在无损发送 ${cleanPaths.length} 项到「${dest.deviceName}」...`, 'info');
+  try {
+    const res = await apiJson('/api/v1/local/push-to-peer', {
+      method: 'POST',
+      body: JSON.stringify({
+        rootId,
+        paths: cleanPaths,
+        targetHost: dest.host,
+        targetPort: dest.port,
+        targetToken: dest.token,
+        targetDeviceId: dest.deviceId,
+        targetName: dest.deviceName,
+      }),
+    });
+    appState.fm.selectedPaths.clear();
+    appState.fm.selectMode = false;
+    await loadLocalState();
+    const failCount = (res.failed || []).length;
+    showToast(
+      failCount > 0
+        ? `已发送 ${res.sentCount} 个文件到「${dest.deviceName}」，${failCount} 个失败`
+        : `已无损发送 ${res.sentCount} 个文件到「${dest.deviceName}」（SHA-256 校验通过）`,
+      failCount > 0 ? 'info' : 'success'
+    );
+  } catch (err) {
+    if (err.status === 401) {
+      await invalidateDeadPeerToken(dest);
+      showToast(`与「${dest.deviceName}」的配对凭证已失效，请重新配对`, 'error');
+    } else {
+      showToast(err.message, 'error');
+    }
+  }
+}
+
+async function pullRemotePathsToLocal(target, rootId, relPaths) {
+  const cleanPaths = (relPaths || []).filter(Boolean);
+  if (cleanPaths.length === 0) return;
+  if (!appState.isLocalHost) {
+    // Guest browser fallback: trigger individual file downloads
+    for (const p of cleanPaths) {
+      const qs = new URLSearchParams({ root: rootId, path: p, download: '1', token: target.token });
+      const a = document.createElement('a');
+      a.href = `${target.baseUrl}/api/v1/fs/download?${qs.toString()}`;
+      a.download = '';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+    return;
+  }
+  showToast(`正在无损下载 ${cleanPaths.length} 个文件到本机接收目录...`, 'info');
+  try {
+    const res = await apiJson('/api/v1/local/pull-from-peer', {
+      method: 'POST',
+      body: JSON.stringify({
+        rootId,
+        paths: cleanPaths,
+        sourceHost: target.host,
+        sourcePort: target.port,
+        sourceToken: target.token,
+        sourceDeviceId: target.deviceId,
+        sourceName: target.deviceName,
+      }),
+    });
+    appState.fm.selectedPaths.clear();
+    appState.fm.selectMode = false;
+    await loadLocalState();
+    showToast(`已无损保存 ${res.receivedCount} 个文件到本机接收目录`, 'success');
+  } catch (err) {
+    if (err.status === 401) {
+      await invalidateDeadPeerToken(target);
+      showToast(`与「${target.deviceName}」的配对凭证已失效，请重新配对`, 'error');
+    } else {
+      showToast(err.message, 'error');
+    }
+  }
+}
+
+function renderAndroidStoragePermWarning() {
+  if (!appState.isLocalHost) return '';
+  const self = appState.local?.self;
+  if (self?.platform !== 'android' || self?.hasAllFilesPermission !== false) return '';
+  return `
+    <div class="perm-warn-banner">
+      <div>
+        <strong>未授予「所有文件访问权限」</strong>：Android 系统可能会隐藏 Word、PDF、压缩包等文档文件，仅显示图片/视频。
+      </div>
+      <button class="btn btn-primary btn-sm" id="btnReqAllFilesPerm">立即开启权限</button>
+    </div>`;
+}
+
+function bindAndroidPermBannerEvent() {
+  document.getElementById('btnReqAllFilesPerm')?.addEventListener('click', () => {
+    apiJson('/api/v1/local/system/request-storage-perm', { method: 'POST' }).catch(() => {});
+  });
+}
+
+// Unified single source of truth for BOTH Live Transfer Queue AND 收发文件 History (prevents desync!)
+function getUnifiedSentLists() {
+  const persistedSent = (appState.local?.transfers || []).filter((t) => t.direction === 'sent');
+  const persistedIds = new Set(persistedSent.map((t) => t.id));
+  // Show in-progress / error / unlogged queue items at top, without duplicating records already saved in persistedSent
+  const activeQueue = appState.uploadQueue.filter((q) => !q.loggedTransferId || !persistedIds.has(q.loggedTransferId));
+  return { activeQueue, persistedSent, totalCount: activeQueue.length + persistedSent.length };
+}
+
+function getUnifiedReceivedList() {
+  return (appState.local?.transfers || []).filter((t) => t.direction !== 'sent');
 }
 
 // ---------------- Target Banner ----------------
@@ -1347,16 +1503,19 @@ function renderRemoteGuestGate(root) {
 function renderTransferView(root) {
   const target = getActiveTarget();
   const canSend = target && target.paired && !target.isSelf;
-  const receivedRecords = (appState.local?.transfers || []).filter((t) => t.direction === 'received');
-  const sentQueueCount = appState.uploadQueue.length;
+  const receivedRecords = getUnifiedReceivedList();
+  const { activeQueue, persistedSent, totalCount: sentQueueCount } = getUnifiedSentLists();
   const recvQueueCount = receivedRecords.length;
 
   let queueBodyHtml = '';
   if (appState.queueTab === 'sent') {
     if (sentQueueCount === 0) {
-      queueBodyHtml = `<div class="empty-state" style="padding:22px 12px">本次会话暂无发送任务，拖拽或选择文件即可开始无损发送</div>`;
+      queueBodyHtml = `<div class="empty-state" style="padding:22px 12px">暂无已发送文件，拖拽或选择文件即可开始无损发送</div>`;
     } else {
-      queueBodyHtml = `<div class="queue-list" id="transferQueueList">${appState.uploadQueue.map(renderSentQueueItem).join('')}</div>`;
+      queueBodyHtml = `<div class="queue-list" id="transferQueueList">
+        ${activeQueue.map(renderSentQueueItem).join('')}
+        ${persistedSent.slice(0, 12).map((t) => renderTransferRecordCard(t)).join('')}
+      </div>`;
     }
   } else {
     if (recvQueueCount === 0) {
@@ -1399,7 +1558,7 @@ function renderTransferView(root) {
             <button class="seg-pill ${appState.queueTab === 'sent' ? 'active' : ''}" data-qtab="sent" type="button">已发送 (${sentQueueCount})</button>
             <button class="seg-pill ${appState.queueTab === 'received' ? 'active' : ''}" data-qtab="received" type="button">已接收 (${recvQueueCount})</button>
           </div>
-          ${appState.queueTab === 'sent' && sentQueueCount > 0 ? `<button class="btn btn-secondary btn-sm" id="btnClearFinishedQueue">清除已完成</button>` : ''}
+          ${appState.queueTab === 'sent' && activeQueue.some((q) => !['hashing', 'uploading', 'verifying'].includes(q.status)) ? `<button class="btn btn-secondary btn-sm" id="btnClearFinishedQueue">清除已完成</button>` : ''}
           ${appState.isLocalHost ? `<button class="btn btn-secondary btn-sm" id="btnGoAllHistory">全部收发文件</button>` : ''}
         </div>
       </div>
@@ -1609,7 +1768,7 @@ function bindQueueAndRecordEvents(root) {
     btn.addEventListener('click', () => {
       const rec = (appState.local?.transfers || []).find((t) => t.id === btn.dataset.locateTid);
       if (!rec) return;
-      if (rec.direction === 'received') {
+      if (rec.direction === 'received' || (rec.savedPath && appState.isLocalHost)) {
         openLocationForItem({
           isLocal: true,
           transferId: rec.id,
@@ -1622,7 +1781,7 @@ function bindQueueAndRecordEvents(root) {
         if (peer) {
           openLocationForItem({ target: peer, rootId: rec.rootId || 'receive', relPath: rec.relPath || rec.fileName });
         } else {
-          showToast('该文件已发送到对方设备，请先确保对方设备在线后定位查看', 'info');
+          showToast('该文件已发送到对方设备，请先确保对方设备在线后查看对方目录', 'info');
         }
       }
     });
@@ -1674,17 +1833,20 @@ async function previewTransferRecord(rec) {
   const mime = guessClientMime(rec.fileName, rec.mime);
   if (rec.direction === 'received' && appState.isLocalHost) {
     const fileUrl = `/api/v1/local/transfer/file?id=${encodeURIComponent(rec.id)}`;
+    const pushDest = getSelectedPushTarget();
     openUnifiedPreviewModal({
       name: rec.fileName,
       mime,
       size: rec.size,
       subtitle: `已接收 · 来自 ${rec.peerName || '对端设备'}`,
       fileUrl,
-      dlUrl: `${fileUrl}&download=1`,
+      dlUrl: '',
       docPreviewUrl: `/api/v1/local/transfer/preview-doc?id=${encodeURIComponent(rec.id)}`,
       isLocalAndroid: appState.local?.self?.platform === 'android',
       transferId: rec.id,
       savedPath: rec.savedPath,
+      pushDest,
+      onPushToPeer: () => pushLocalPathsToPeer(rec.rootId || 'receive', [rec.relPath || rec.fileName], pushDest),
       onLocate: () =>
         openLocationForItem({
           isLocal: true,
@@ -1700,6 +1862,12 @@ async function previewTransferRecord(rec) {
   // Sent record: use session blob if available, or fetch from receiving peer
   const cached = sessionSentCache.get(rec.id);
   const peer = getMergedPeers().find((p) => p.deviceId === rec.peerDeviceId && p.paired);
+  const sentLocateFn =
+    rec.savedPath && appState.isLocalHost
+      ? () => openLocationForItem({ isLocal: true, transferId: rec.id, savedPath: rec.savedPath })
+      : peer
+        ? () => openLocationForItem({ target: peer, rootId: rec.rootId || 'receive', relPath: rec.relPath || rec.fileName })
+        : null;
   if (peer) {
     const qs = new URLSearchParams({ root: rec.rootId || 'receive', path: rec.relPath || rec.fileName, token: peer.token });
     openUnifiedPreviewModal({
@@ -1708,10 +1876,13 @@ async function previewTransferRecord(rec) {
       size: rec.size,
       subtitle: `已发送 · 目标 ${rec.peerName || peer.deviceName}`,
       fileUrl: cached?.blobUrl || `${peer.baseUrl}/api/v1/fs/download?${qs.toString()}`,
-      dlUrl: `${peer.baseUrl}/api/v1/fs/download?${qs.toString()}&download=1`,
+      dlUrl: rec.savedPath && appState.isLocalHost ? '' : `${peer.baseUrl}/api/v1/fs/download?${qs.toString()}&download=1`,
       docPreviewUrl: `${peer.baseUrl}/api/v1/fs/preview-doc?${qs.toString()}`,
       localFileObj: cached?.file || null,
-      onLocate: () => openLocationForItem({ target: peer, rootId: rec.rootId || 'receive', relPath: rec.relPath || rec.fileName }),
+      isLocalAndroid: Boolean(rec.savedPath && appState.isLocalHost && appState.local?.self?.platform === 'android'),
+      transferId: rec.savedPath ? rec.id : '',
+      savedPath: rec.savedPath || '',
+      onLocate: sentLocateFn,
     });
     return;
   }
@@ -1722,8 +1893,9 @@ async function previewTransferRecord(rec) {
       size: rec.size,
       subtitle: `已发送 · 目标 ${rec.peerName || '-'}`,
       fileUrl: cached.blobUrl,
-      dlUrl: cached.blobUrl,
+      dlUrl: '',
       localFileObj: cached.file,
+      onLocate: sentLocateFn,
     });
     return;
   }
@@ -1939,8 +2111,10 @@ async function runSingleLosslessUpload(target, q, customUploadTarget) {
         }),
       }).catch(() => null);
       if (logRes?.record?.id) {
+        q.loggedTransferId = logRes.record.id;
         const cached = sessionSentCache.get(q.id);
         if (cached) sessionSentCache.set(logRes.record.id, cached);
+        await loadLocalState();
       }
     }
 
@@ -1965,7 +2139,10 @@ async function runSingleLosslessUpload(target, q, customUploadTarget) {
 function updateQueueDom() {
   const listEl = document.getElementById('transferQueueList');
   if (listEl && appState.queueTab === 'sent') {
-    listEl.innerHTML = appState.uploadQueue.map(renderSentQueueItem).join('');
+    const { activeQueue, persistedSent } = getUnifiedSentLists();
+    listEl.innerHTML =
+      activeQueue.map(renderSentQueueItem).join('') +
+      persistedSent.slice(0, 12).map((t) => renderTransferRecordCard(t)).join('');
     bindQueueAndRecordEvents(listEl);
   } else if (appState.activeTab === 'transfer') {
     renderCurrentView();
@@ -2098,9 +2275,49 @@ function renderFilesView(root) {
     return;
   }
 
+  const isSelf = Boolean(target.isSelf);
+  const pairedTargets = getPairedPushTargets();
+  const pushDest = getSelectedPushTarget();
   const filtered = getSortedFilteredFmItems();
+  const visiblePathSet = new Set(filtered.map((i) => i.path));
+  // Drop stale selections not in current visible list
+  for (const sp of [...fm.selectedPaths]) {
+    if (!visiblePathSet.has(sp)) fm.selectedPaths.delete(sp);
+  }
+  const selectedCount = fm.selectedPaths.size;
+
   const crumbs = fm.path ? fm.path.split('/').filter(Boolean) : [];
   const activeRootObj = fm.roots.find((r) => r.id === fm.rootId);
+  const pushSvg = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
+  const dlSvg = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
+
+  const batchBarHtml = fm.selectMode
+    ? `
+    <div class="batch-bar">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <strong style="font-size:13px">已选 ${selectedCount} / ${filtered.length} 项</strong>
+        <button class="btn btn-secondary btn-sm" id="fmSelectAllBtn">全选</button>
+        <button class="btn btn-secondary btn-sm" id="fmInvertSelBtn">反选</button>
+        <button class="btn btn-secondary btn-sm" id="fmClearSelBtn">清空</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        ${isSelf
+          ? `${pairedTargets.length > 1
+              ? `<select id="fmPushTargetSelect" class="select" style="width:auto;padding:5px 8px;font-size:12.5px">
+                  ${pairedTargets
+                    .map((p) => `<option value="${escapeHtml(p.deviceId)}" ${pushDest?.deviceId === p.deviceId ? 'selected' : ''}>发送到：${escapeHtml(p.deviceName)}</option>`)
+                    .join('')}
+                </select>`
+              : ''}
+            <button class="btn btn-accent btn-sm" id="fmBatchPushBtn" ${selectedCount === 0 || !pushDest ? 'disabled' : ''}>
+              ${pushDest ? `上传发送到「${escapeHtml(pushDest.deviceName)}」(${selectedCount})` : '请先配对一台目标设备'}
+            </button>`
+          : `<button class="btn btn-accent btn-sm" id="fmBatchPullBtn" ${selectedCount === 0 ? 'disabled' : ''}>无损下载所选 (${selectedCount})</button>`}
+        ${fm.allowWrite ? `<button class="btn btn-danger btn-sm" id="fmBatchDelBtn" ${selectedCount === 0 ? 'disabled' : ''}>批量删除 (${selectedCount})</button>` : ''}
+        <button class="btn btn-secondary btn-sm" id="fmExitSelectBtn">完成</button>
+      </div>
+    </div>`
+    : '';
 
   let bodyHtml = '';
   if (fm.loading) {
@@ -2111,21 +2328,30 @@ function renderFilesView(root) {
     bodyHtml = `
       <div class="empty-state">
         <div style="font-weight:550;color:var(--text-secondary)">${fm.search ? '没有匹配的文件' : '当前文件夹为空'}</div>
-        ${fm.allowWrite ? `<div style="font-size:12.5px">你可以直接将文件拖拽到此区域上传</div>` : ''}
+        ${!isSelf && fm.allowWrite ? `<div style="font-size:12.5px">你可以直接将文件拖拽到此区域上传</div>` : ''}
       </div>`;
   } else if (fm.viewMode === 'grid') {
     bodyHtml = `
       <div class="file-grid">
         ${filtered
           .map((item) => {
+            const checked = fm.selectedPaths.has(item.path);
             const hl = fm.highlightPath === item.path ? 'file-row-highlight' : '';
+            const primaryActionBtn = isSelf
+              ? `<button class="icon-btn" title="${pushDest ? `发送到 ${escapeHtml(pushDest.deviceName)}` : '请先配对目标设备'}" data-push-path="${escapeHtml(item.path)}" style="width:26px;height:26px;color:var(--accent)">${pushSvg}</button>`
+              : !item.isDir
+                ? `<button class="icon-btn" title="无损下载" data-dl-path="${escapeHtml(item.path)}" style="width:26px;height:26px">${dlSvg}</button>`
+                : '';
             return `
-            <div class="file-card ${hl}" data-open-path="${escapeHtml(item.path)}" data-is-dir="${item.isDir ? '1' : '0'}">
-              <div class="grid-cover ${item.isDir ? 'dir' : ''}">${buildItemThumbHtml(target, fm.rootId, item)}</div>
+            <div class="file-card ${hl} ${checked ? 'selected-card' : ''}" data-open-path="${escapeHtml(item.path)}" data-is-dir="${item.isDir ? '1' : '0'}">
+              <div class="grid-cover ${item.isDir ? 'dir' : ''}">
+                ${buildItemThumbHtml(target, fm.rootId, item)}
+                ${fm.selectMode ? `<input type="checkbox" class="file-check" data-chk-path="${escapeHtml(item.path)}" ${checked ? 'checked' : ''} style="position:absolute;left:8px;top:8px" />` : ''}
+              </div>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
                 <div class="file-name-text" style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div>
                 <div style="display:flex;gap:2px">
-                  ${!item.isDir ? `<button class="icon-btn" title="无损下载" data-dl-path="${escapeHtml(item.path)}" style="width:26px;height:26px"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>` : ''}
+                  ${primaryActionBtn}
                   ${fm.allowWrite ? `<button class="icon-btn" title="删除" data-del-path="${escapeHtml(item.path)}" data-del-name="${escapeHtml(item.name)}" style="width:26px;height:26px;color:var(--danger)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg></button>` : ''}
                 </div>
               </div>
@@ -2139,6 +2365,7 @@ function renderFilesView(root) {
       <table class="file-table">
         <thead>
           <tr>
+            ${fm.selectMode ? `<th style="width:36px"><input type="checkbox" class="file-check" id="fmHeaderCheckAll" ${filtered.length > 0 && selectedCount === filtered.length ? 'checked' : ''} title="全选/取消全选" /></th>` : ''}
             <th>名称</th>
             <th class="hide-mobile" style="width:105px">大小</th>
             <th class="hide-mobile" style="width:148px">修改时间</th>
@@ -2148,7 +2375,7 @@ function renderFilesView(root) {
         <tbody>
           ${fm.parentPath !== null
             ? `<tr>
-                <td colspan="4">
+                <td colspan="${fm.selectMode ? 5 : 4}">
                   <div class="file-name-cell" id="fmGoUpRow">
                     <div class="file-icon dir"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></div>
                     <span class="file-name-text">返回上一级</span>
@@ -2158,9 +2385,16 @@ function renderFilesView(root) {
             : ''}
           ${filtered
             .map((item) => {
+              const checked = fm.selectedPaths.has(item.path);
               const hl = fm.highlightPath === item.path ? 'file-row-highlight' : '';
+              const primaryActionBtn = isSelf
+                ? `<button class="icon-btn" title="${pushDest ? `上传发送到 ${escapeHtml(pushDest.deviceName)}` : '请先配对目标设备'}" data-push-path="${escapeHtml(item.path)}" style="color:var(--accent)">${pushSvg}</button>`
+                : !item.isDir
+                  ? `<button class="icon-btn" title="无损下载" data-dl-path="${escapeHtml(item.path)}">${dlSvg}</button>`
+                  : '';
               return `
-              <tr class="${hl}">
+              <tr class="${hl}" style="${checked ? 'background:var(--accent-soft)' : ''}">
+                ${fm.selectMode ? `<td><input type="checkbox" class="file-check" data-chk-path="${escapeHtml(item.path)}" ${checked ? 'checked' : ''} /></td>` : ''}
                 <td>
                   <div class="file-name-cell" data-open-path="${escapeHtml(item.path)}" data-is-dir="${item.isDir ? '1' : '0'}">
                     <div class="file-icon ${item.isDir ? 'dir' : ''}">${buildItemThumbHtml(target, fm.rootId, item)}</div>
@@ -2171,7 +2405,7 @@ function renderFilesView(root) {
                 <td class="hide-mobile" style="color:var(--text-muted);font-size:12px">${formatTime(item.mtimeMs)}</td>
                 <td>
                   <div class="file-actions">
-                    ${!item.isDir ? `<button class="icon-btn" title="无损下载" data-dl-path="${escapeHtml(item.path)}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>` : ''}
+                    ${primaryActionBtn}
                     ${fm.allowWrite ? `<button class="icon-btn" title="重命名" data-ren-path="${escapeHtml(item.path)}" data-ren-name="${escapeHtml(item.name)}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>` : ''}
                     ${fm.allowWrite ? `<button class="icon-btn" title="删除" data-del-path="${escapeHtml(item.path)}" data-del-name="${escapeHtml(item.name)}" style="color:var(--danger)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg></button>` : ''}
                   </div>
@@ -2184,7 +2418,8 @@ function renderFilesView(root) {
   }
 
   root.innerHTML = `
-    ${renderTargetBanner(target, '无线访问')}
+    ${renderTargetBanner(target, isSelf ? '本机文件' : '无线访问')}
+    ${isSelf ? renderAndroidStoragePermWarning() : ''}
     <div class="card">
       <div class="root-pills">
         ${fm.roots
@@ -2207,20 +2442,24 @@ function renderFilesView(root) {
         </div>
 
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-          <input id="fmSearchInput" class="input" placeholder="筛选当前目录..." value="${escapeHtml(fm.search)}" style="width:138px;padding:6px 10px;font-size:12.5px" />
+          <input id="fmSearchInput" class="input" placeholder="筛选当前目录..." value="${escapeHtml(fm.search)}" style="width:134px;padding:6px 10px;font-size:12.5px" />
           <select id="fmSortSelect" class="select" style="width:auto;padding:6px 8px;font-size:12.5px">
             <option value="mtime" ${fm.sortBy === 'mtime' ? 'selected' : ''}>最新修改</option>
             <option value="name" ${fm.sortBy === 'name' ? 'selected' : ''}>按名称</option>
             <option value="size" ${fm.sortBy === 'size' ? 'selected' : ''}>按大小</option>
           </select>
-          ${fm.allowWrite ? `<button class="btn btn-primary btn-sm" id="fmUploadFileBtn">上传文件</button>` : ''}
+          <button class="btn ${fm.selectMode ? 'btn-accent' : 'btn-secondary'} btn-sm" id="fmToggleSelectBtn">${fm.selectMode ? '退出多选' : '多选'}</button>
+          ${!isSelf && fm.allowWrite ? `<button class="btn btn-primary btn-sm" id="fmUploadFileBtn">上传文件</button>` : ''}
+          ${isSelf ? `<button class="btn btn-secondary btn-sm" id="fmOpenSysCurFolderBtn">系统文件管理打开</button>` : ''}
           ${fm.allowWrite ? `<button class="btn btn-secondary btn-sm" id="fmMkdirBtn">新建文件夹</button>` : ''}
-          ${!target.isSelf ? `<button class="btn btn-secondary btn-sm" id="fmWebdavBtn">挂载为网络磁盘</button>` : ''}
+          ${!isSelf ? `<button class="btn btn-secondary btn-sm" id="fmWebdavBtn">挂载为网络磁盘</button>` : ''}
           <button class="btn btn-secondary btn-sm" id="fmViewToggleBtn">${fm.viewMode === 'list' ? '封面网格' : '列表'}</button>
           <button class="btn btn-secondary btn-sm" id="fmHideDotBtn" title="切换显示 .cache 等隐藏系统文件">${fm.hideDotFiles ? '显示隐藏项' : '隐藏系统项'}</button>
           <button class="icon-btn" id="fmRefreshBtn" title="刷新"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></button>
         </div>
       </div>
+
+      ${batchBarHtml}
 
       <div id="fmDropSurface" class="fm-drop-surface">
         ${bodyHtml}
@@ -2228,6 +2467,7 @@ function renderFilesView(root) {
     </div>`;
 
   bindTargetBannerEvents(target);
+  bindAndroidPermBannerEvent();
   if (fm.highlightPath) {
     setTimeout(() => { appState.fm.highlightPath = ''; }, 2400);
   }
@@ -2237,6 +2477,7 @@ function renderFilesView(root) {
       appState.fm.rootId = btn.dataset.rootId;
       appState.fm.path = '';
       appState.fm.search = '';
+      appState.fm.selectedPaths.clear();
       pushNavState();
       loadRemoteFileList();
     });
@@ -2246,6 +2487,7 @@ function renderFilesView(root) {
     btn.addEventListener('click', () => {
       appState.fm.path = btn.dataset.crumbPath;
       appState.fm.search = '';
+      appState.fm.selectedPaths.clear();
       pushNavState();
       loadRemoteFileList();
     });
@@ -2254,6 +2496,7 @@ function renderFilesView(root) {
   document.getElementById('fmGoUpRow')?.addEventListener('click', () => {
     appState.fm.path = fm.parentPath || '';
     appState.fm.search = '';
+    appState.fm.selectedPaths.clear();
     pushNavState();
     loadRemoteFileList();
   });
@@ -2271,6 +2514,103 @@ function renderFilesView(root) {
   document.getElementById('fmSortSelect')?.addEventListener('change', (e) => {
     appState.fm.sortBy = e.target.value;
     renderCurrentView();
+  });
+
+  document.getElementById('fmToggleSelectBtn')?.addEventListener('click', () => {
+    appState.fm.selectMode = !appState.fm.selectMode;
+    if (!appState.fm.selectMode) appState.fm.selectedPaths.clear();
+    renderCurrentView();
+  });
+
+  document.getElementById('fmExitSelectBtn')?.addEventListener('click', () => {
+    appState.fm.selectMode = false;
+    appState.fm.selectedPaths.clear();
+    renderCurrentView();
+  });
+
+  document.getElementById('fmSelectAllBtn')?.addEventListener('click', () => {
+    for (const item of filtered) appState.fm.selectedPaths.add(item.path);
+    renderCurrentView();
+  });
+
+  document.getElementById('fmInvertSelBtn')?.addEventListener('click', () => {
+    for (const item of filtered) {
+      if (appState.fm.selectedPaths.has(item.path)) appState.fm.selectedPaths.delete(item.path);
+      else appState.fm.selectedPaths.add(item.path);
+    }
+    renderCurrentView();
+  });
+
+  document.getElementById('fmClearSelBtn')?.addEventListener('click', () => {
+    appState.fm.selectedPaths.clear();
+    renderCurrentView();
+  });
+
+  document.getElementById('fmHeaderCheckAll')?.addEventListener('change', (e) => {
+    if (e.target.checked) {
+      for (const item of filtered) appState.fm.selectedPaths.add(item.path);
+    } else {
+      appState.fm.selectedPaths.clear();
+    }
+    renderCurrentView();
+  });
+
+  document.getElementById('fmPushTargetSelect')?.addEventListener('change', (e) => {
+    appState.fm.pushTargetId = e.target.value;
+    renderCurrentView();
+  });
+
+  document.getElementById('fmBatchPushBtn')?.addEventListener('click', () => {
+    pushLocalPathsToPeer(fm.rootId, [...fm.selectedPaths], getSelectedPushTarget());
+  });
+
+  document.getElementById('fmBatchPullBtn')?.addEventListener('click', () => {
+    const fileOnlyPaths = [...fm.selectedPaths].filter((p) => {
+      const it = filtered.find((x) => x.path === p);
+      return it && !it.isDir;
+    });
+    if (fileOnlyPaths.length === 0) {
+      showToast('请勾选文件进行批量下载（文件夹请进入后全选）', 'info');
+      return;
+    }
+    pullRemotePathsToLocal(target, fm.rootId, fileOnlyPaths);
+  });
+
+  document.getElementById('fmBatchDelBtn')?.addEventListener('click', () => {
+    const toDelete = [...fm.selectedPaths];
+    if (toDelete.length === 0) return;
+    openConfirmModal({
+      title: `确认批量删除 ${toDelete.length} 项？`,
+      message: `将从「${target.deviceName}」永久删除所选的 ${toDelete.length} 个文件或文件夹，此操作不可撤销。`,
+      confirmText: `确认删除 (${toDelete.length})`,
+      danger: true,
+      onConfirm: async () => {
+        for (const delPath of toDelete) {
+          const qs = new URLSearchParams({ root: fm.rootId, path: delPath });
+          await apiJson(`${target.baseUrl}/api/v1/fs/delete?${qs.toString()}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${target.token}` },
+          });
+        }
+        appState.fm.selectedPaths.clear();
+        showToast(`已删除 ${toDelete.length} 项`, 'success');
+        await loadRemoteFileList();
+      },
+    });
+  });
+
+  root.querySelectorAll('[data-chk-path]').forEach((chk) => {
+    chk.addEventListener('click', (e) => e.stopPropagation());
+    chk.addEventListener('change', (e) => {
+      const p = chk.dataset.chkPath;
+      if (e.target.checked) appState.fm.selectedPaths.add(p);
+      else appState.fm.selectedPaths.delete(p);
+      renderCurrentView();
+    });
+  });
+
+  document.getElementById('fmOpenSysCurFolderBtn')?.addEventListener('click', () => {
+    openLocationForItem({ isLocal: true, rootId: fm.rootId, relPath: fm.path });
   });
 
   document.getElementById('fmHideDotBtn')?.addEventListener('click', () => {
@@ -2313,18 +2653,32 @@ function renderFilesView(root) {
 
   root.querySelectorAll('[data-open-path]').forEach((el) => {
     el.addEventListener('click', (e) => {
-      if (e.target.closest('button')) return;
+      if (e.target.closest('button') || e.target.closest('input')) return;
       const itemPath = el.dataset.openPath;
       const isDir = el.dataset.isDir === '1';
+      if (fm.selectMode) {
+        if (appState.fm.selectedPaths.has(itemPath)) appState.fm.selectedPaths.delete(itemPath);
+        else appState.fm.selectedPaths.add(itemPath);
+        renderCurrentView();
+        return;
+      }
       if (isDir) {
         appState.fm.path = itemPath;
         appState.fm.search = '';
+        appState.fm.selectedPaths.clear();
         pushNavState();
         loadRemoteFileList();
       } else {
         const item = fm.items.find((i) => i.path === itemPath);
         if (item) openPreviewAndEditModal(target, fm.rootId, item, fm.allowWrite, filtered);
       }
+    });
+  });
+
+  root.querySelectorAll('[data-push-path]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      pushLocalPathsToPeer(fm.rootId, [btn.dataset.pushPath], getSelectedPushTarget());
     });
   });
 
@@ -2399,7 +2753,7 @@ function renderFilesView(root) {
   });
 
   const surf = document.getElementById('fmDropSurface');
-  if (fm.allowWrite && surf) {
+  if (!isSelf && fm.allowWrite && surf) {
     surf.addEventListener('dragover', (e) => {
       e.preventDefault();
       surf.classList.add('drag-over');
@@ -2424,18 +2778,29 @@ async function uploadItemsToCurrentFolder(items) {
 // ---------------- View 3: Independent Receive / Send Files Window ----------------
 
 function renderHistoryView(root) {
-  const all = appState.local?.transfers || [];
-  const recvList = all.filter((t) => t.direction !== 'sent');
-  const sentList = all.filter((t) => t.direction === 'sent');
-  const shown =
-    appState.historyFilter === 'received'
-      ? recvList
-      : appState.historyFilter === 'sent'
-        ? sentList
-        : all;
+  const recvList = getUnifiedReceivedList();
+  const { activeQueue, persistedSent, totalCount: sentCount } = getUnifiedSentLists();
+  const totalAll = recvList.length + sentCount;
   const recvDir = appState.local?.self?.receiveDir || '';
 
+  let listHtml = '';
+  if (appState.historyFilter === 'received') {
+    listHtml = recvList.length === 0
+      ? `<div class="empty-state">暂无已接收文件记录</div>`
+      : `<div class="queue-list">${recvList.map(renderTransferRecordCard).join('')}</div>`;
+  } else if (appState.historyFilter === 'sent') {
+    listHtml = sentCount === 0
+      ? `<div class="empty-state">暂无已发送文件记录</div>`
+      : `<div class="queue-list">${activeQueue.map(renderSentQueueItem).join('')}${persistedSent.map(renderTransferRecordCard).join('')}</div>`;
+  } else {
+    const allPersisted = appState.local?.transfers || [];
+    listHtml = totalAll === 0
+      ? `<div class="empty-state">暂无收发文件记录</div>`
+      : `<div class="queue-list">${activeQueue.map(renderSentQueueItem).join('')}${allPersisted.map(renderTransferRecordCard).join('')}</div>`;
+  }
+
   root.innerHTML = `
+    ${renderAndroidStoragePermWarning()}
     <div class="card">
       <div class="card-header">
         <div>
@@ -2443,25 +2808,24 @@ function renderHistoryView(root) {
           <p class="card-subtitle">接收保存位置：<span style="font-family:var(--font-mono)">${escapeHtml(recvDir)}</span></p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <button class="btn btn-primary btn-sm" id="btnOpenRecvDir">打开接收文件夹</button>
-          ${all.length > 0 ? `<button class="btn btn-secondary btn-sm" id="btnClearHistory">清空记录</button>` : ''}
+          <button class="btn btn-primary btn-sm" id="btnOpenRecvDir">系统文件管理打开</button>
+          ${totalAll > 0 ? `<button class="btn btn-secondary btn-sm" id="btnClearHistory">清空记录</button>` : ''}
         </div>
       </div>
 
       <div style="margin-bottom:14px">
         <div class="seg-pills">
           <button class="seg-pill ${appState.historyFilter === 'received' ? 'active' : ''}" data-hfilter="received" type="button">已接收 (${recvList.length})</button>
-          <button class="seg-pill ${appState.historyFilter === 'sent' ? 'active' : ''}" data-hfilter="sent" type="button">已发送 (${sentList.length})</button>
-          <button class="seg-pill ${appState.historyFilter === 'all' ? 'active' : ''}" data-hfilter="all" type="button">全部 (${all.length})</button>
+          <button class="seg-pill ${appState.historyFilter === 'sent' ? 'active' : ''}" data-hfilter="sent" type="button">已发送 (${sentCount})</button>
+          <button class="seg-pill ${appState.historyFilter === 'all' ? 'active' : ''}" data-hfilter="all" type="button">全部 (${totalAll})</button>
         </div>
       </div>
 
-      ${shown.length === 0
-        ? `<div class="empty-state">暂无${appState.historyFilter === 'received' ? '已接收' : appState.historyFilter === 'sent' ? '已发送' : ''}文件记录</div>`
-        : `<div class="queue-list">${shown.map(renderTransferRecordCard).join('')}</div>`}
+      ${listHtml}
     </div>`;
 
   bindQueueAndRecordEvents(root);
+  bindAndroidPermBannerEvent();
 
   root.querySelectorAll('[data-hfilter]').forEach((b) => {
     b.addEventListener('click', () => {
@@ -2683,6 +3047,7 @@ function renderSettingsView(root) {
   const isWin = self.platform === 'windows';
 
   root.innerHTML = `
+    ${renderAndroidStoragePermWarning()}
     <div class="card">
       <div class="card-header">
         <div>
@@ -2864,14 +3229,14 @@ function renderSettingsView(root) {
           <h3 class="card-title">关于 轻传 AirLink</h3>
           <p class="card-subtitle">轻量、开源、零压缩的跨端局域网与热点无损互传软件</p>
         </div>
-        <span class="pill pill-accent">v${escapeHtml(self.version || '1.3.0')}</span>
+        <span class="pill pill-accent">v${escapeHtml(self.version || '1.4.0')}</span>
       </div>
       <div class="toggle-row">
         <div>
           <div style="font-weight:600">当前软件版本</div>
           <div style="font-size:12.5px;color:var(--text-secondary)">${isWin ? 'Windows 独立桌面版' : 'Android 原生客户端'} · 协议版本 airlink-v1</div>
         </div>
-        <span style="font-family:var(--font-mono);font-weight:650">v${escapeHtml(self.version || '1.3.0')}</span>
+        <span style="font-family:var(--font-mono);font-weight:650">v${escapeHtml(self.version || '1.4.0')}</span>
       </div>
       <div class="toggle-row" style="flex-wrap:wrap">
         <div style="min-width:0;flex:1 1 220px">
@@ -2886,6 +3251,8 @@ function renderSettingsView(root) {
         </div>
       </div>
     </div>`;
+
+  bindAndroidPermBannerEvent();
 
   document.getElementById('btnSaveDeviceName')?.addEventListener('click', async () => {
     const deviceName = document.getElementById('setDeviceName').value.trim();
@@ -3469,8 +3836,10 @@ function renderOfficePreviewHtml(data, activeSheetIdx = 0) {
 async function openPreviewAndEditModal(target, rootId, item, allowWrite, siblingList = []) {
   const qs = new URLSearchParams({ root: rootId, path: item.path, token: target.token });
   const fileUrl = `${target.baseUrl}/api/v1/fs/download?${qs.toString()}`;
-  const dlUrl = `${fileUrl}&download=1`;
+  const isSelf = Boolean(target.isSelf);
+  const dlUrl = isSelf ? '' : `${fileUrl}&download=1`;
   const docPreviewUrl = `${target.baseUrl}/api/v1/fs/preview-doc?${qs.toString()}`;
+  const pushDest = isSelf ? getSelectedPushTarget() : null;
 
   // Build sibling media gallery for Next/Prev inside fullscreen lightbox
   const mediaSiblings = (siblingList || [])
@@ -3482,10 +3851,10 @@ async function openPreviewAndEditModal(target, rootId, item, allowWrite, sibling
         name: s.name,
         mime: s.mime,
         fileUrl: u,
-        dlUrl: `${u}&download=1`,
+        dlUrl: isSelf ? '' : `${u}&download=1`,
         onLocate: () =>
           openLocationForItem({
-            isLocal: Boolean(target.isSelf),
+            isLocal: isSelf,
             target,
             rootId,
             relPath: s.path,
@@ -3509,10 +3878,12 @@ async function openPreviewAndEditModal(target, rootId, item, allowWrite, sibling
     itemPath: item.path,
     mediaGallery: mediaSiblings.length > 0 ? mediaSiblings : null,
     mediaStartIdx: startIdx,
-    isLocalAndroid: Boolean(target.isSelf && appState.local?.self?.platform === 'android'),
+    isLocalAndroid: Boolean(isSelf && appState.local?.self?.platform === 'android'),
+    pushDest,
+    onPushToPeer: isSelf ? () => pushLocalPathsToPeer(rootId, [item.path], pushDest) : null,
     onLocate: () =>
       openLocationForItem({
-        isLocal: Boolean(target.isSelf),
+        isLocal: isSelf,
         target,
         rootId,
         relPath: item.path,
@@ -3538,6 +3909,8 @@ async function openUnifiedPreviewModal({
   isLocalAndroid = false,
   transferId = '',
   savedPath = '',
+  pushDest = null,
+  onPushToPeer = null,
   onLocate = null,
 }) {
   const isImage = isImageFile(name, mime);
@@ -3591,8 +3964,9 @@ async function openUnifiedPreviewModal({
     </div>
     <div class="modal-foot" style="flex-wrap:wrap">
       ${isImage || isVideo ? `<button class="btn btn-accent btn-sm" id="btnEnterFullscreen">全屏${isVideo ? '播放' : '查看'}</button>` : ''}
+      ${onPushToPeer ? `<button class="btn btn-accent btn-sm" id="btnPreviewPushPeer">${pushDest ? `上传发送到「${escapeHtml(pushDest.deviceName)}」` : '发送到配对设备'}</button>` : ''}
       ${onLocate ? `<button class="btn btn-secondary btn-sm" id="btnPreviewLocate">打开文件所在位置</button>` : ''}
-      ${isLocalAndroid && (transferId || savedPath) ? `<button class="btn btn-secondary btn-sm" id="btnAndroidSystemOpen">用系统应用打开</button>` : ''}
+      ${isLocalAndroid && (transferId || savedPath || (rootId && itemPath)) ? `<button class="btn btn-secondary btn-sm" id="btnAndroidSystemOpen">用系统应用打开</button>` : ''}
       ${target && itemPath ? `<button class="btn btn-secondary btn-sm" id="btnVerifyRemoteHash">校验 SHA-256</button>` : ''}
       ${dlUrl ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(dlUrl)}" download="${escapeHtml(name)}" style="text-decoration:none">无损下载</a>` : ''}
       ${isText && allowWrite && target ? `<button class="btn btn-accent btn-sm" id="btnSaveRemoteText">保存修改到对方设备</button>` : ''}
@@ -3630,11 +4004,18 @@ async function openUnifiedPreviewModal({
     if (onLocate) onLocate();
   });
 
+  document.getElementById('btnPreviewPushPeer')?.addEventListener('click', async () => {
+    if (onPushToPeer) {
+      await onPushToPeer();
+      closeModal();
+    }
+  });
+
   document.getElementById('btnAndroidSystemOpen')?.addEventListener('click', async () => {
     try {
       const res = await apiJson('/api/v1/local/system/open-folder', {
         method: 'POST',
-        body: JSON.stringify({ path: savedPath, transferId, openFile: true }),
+        body: JSON.stringify({ path: savedPath, transferId, rootId, relPath: itemPath, openFile: true }),
       });
       if (!res.ok) showToast('手机上未找到可打开此类型的系统应用', 'info');
     } catch (err) {

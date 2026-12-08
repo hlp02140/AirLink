@@ -335,6 +335,71 @@ async function runTests() {
     assert.equal(localFileRes.status, 200);
     assert.equal(Number(localFileRes.headers.get('x-file-size')), originalPayload.length);
 
+    console.log('=== 6. v1.4.0 本机直传推送 (push-to-peer) 与批量拉取 (pull-from-peer) 测试 ===');
+    // Create a local single file and a nested folder inside Peer A's receiveDir, then push both to Peer B
+    const localDocBytes = Buffer.from('这是测试文档内容-2026届.docx模拟数据', 'utf8');
+    const localNestedBytes = crypto.randomBytes(64 * 1024 + 19);
+    const localDocPath = path.join(peerA.configStore.state.receiveDir, '2026届测试文档.txt');
+    const localSubDir = path.join(peerA.configStore.state.receiveDir, '项目资料夹');
+    fs.mkdirSync(localSubDir, { recursive: true });
+    fs.writeFileSync(localDocPath, localDocBytes);
+    fs.writeFileSync(path.join(localSubDir, '嵌套附件.bin'), localNestedBytes);
+
+    const pushRes = await fetch(`${peerA.localUrl}/api/v1/local/push-to-peer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rootId: 'receive',
+        paths: ['2026届测试文档.txt', '项目资料夹'],
+        targetHost: '127.0.0.1',
+        targetPort: portB,
+        targetToken: tokenForB,
+        targetDeviceId: peerB.configStore.state.deviceId,
+        targetName: '模拟设备-B',
+      }),
+    });
+    assert.equal(pushRes.status, 200);
+    const pushData = await pushRes.json();
+    assert.equal(pushData.ok, true);
+    assert.equal(pushData.sentCount, 2, 'Should push both single file and nested folder file');
+    assert.equal(pushData.failed.length, 0);
+
+    // Verify Peer B received both files byte-for-byte
+    const bRecvDoc = path.join(peerB.configStore.state.receiveDir, '2026届测试文档.txt');
+    const bRecvNested = path.join(peerB.configStore.state.receiveDir, '项目资料夹', '嵌套附件.bin');
+    assert.ok(fs.existsSync(bRecvDoc), 'Pushed single file must exist on Peer B');
+    assert.ok(fs.existsSync(bRecvNested), 'Pushed nested folder file must exist on Peer B');
+    assert.equal(Buffer.compare(fs.readFileSync(bRecvDoc), localDocBytes), 0);
+    assert.equal(Buffer.compare(fs.readFileSync(bRecvNested), localNestedBytes), 0);
+
+    // Verify Peer A recorded sent history with local savedPath (so local reveal works)
+    const stAfterPush = await (await fetch(`${peerA.localUrl}/api/v1/local/state`)).json();
+    const sentDocRec = stAfterPush.transfers.find((t) => t.direction === 'sent' && t.fileName === '2026届测试文档.txt');
+    assert.ok(sentDocRec && sentDocRec.savedPath === localDocPath, 'Sent history must record local savedPath');
+    assert.equal(sentDocRec.verified, true);
+
+    // Test batch pull-from-peer: Peer A pulls 成绩单.csv and 封面测试.png from Peer B into Peer A's receiveDir
+    const pullRes = await fetch(`${peerA.localUrl}/api/v1/local/pull-from-peer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rootId: 'receive',
+        paths: ['成绩单.csv', '封面测试.png'],
+        sourceHost: '127.0.0.1',
+        sourcePort: portB,
+        sourceToken: tokenForB,
+        sourceDeviceId: peerB.configStore.state.deviceId,
+        sourceName: '模拟设备-B',
+      }),
+    });
+    assert.equal(pullRes.status, 200);
+    const pullData = await pullRes.json();
+    assert.equal(pullData.ok, true);
+    assert.equal(pullData.receivedCount, 2);
+    assert.equal(Buffer.compare(fs.readFileSync(path.join(peerA.configStore.state.receiveDir, '成绩单.csv')), csvBuf), 0);
+    assert.equal(Buffer.compare(fs.readFileSync(path.join(peerA.configStore.state.receiveDir, '封面测试.png')), tinyPng), 0);
+    console.log('  [PASS] 本机单文件/文件夹直传推送与远程批量无损拉取全部通过');
+
     // Test device deduplication & forget/prune APIs
     await fetch(`${peerA.localUrl}/api/v1/local/trusted/save`, {
       method: 'POST',
@@ -389,7 +454,7 @@ async function runTests() {
     assert.equal(afterRevoke.status, 401, 'Revoked token must immediately fail');
     console.log('  [PASS] WebDAV Class-2、离线文档预览、缩略图封面与令牌实时撤销全部通过');
 
-    console.log('\n全部端到端测试通过 (5/5) ✓');
+    console.log('\n全部端到端测试通过 (6/6) ✓');
   } finally {
     await peerA.close();
     await peerB.close();

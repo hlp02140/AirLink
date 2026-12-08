@@ -36,7 +36,8 @@ class PeerForegroundService : Service() {
             discovery = discovery,
             port = PeerConfig.DEFAULT_HTTP_PORT,
             onOpenHotspot = { MainActivity.openHotspotSettings(applicationContext) },
-            onOpenLocalFile = { file -> MainActivity.openLocalFileOrFolder(applicationContext, file) }
+            onOpenLocalFile = { file, openFile -> MainActivity.openLocalFileOrFolder(applicationContext, file, openFile) },
+            onRequestStoragePerm = { MainActivity.openAllFilesPermissionSettings(applicationContext) }
         )
         serverRef = httpServer
         activePort = httpServer!!.start()

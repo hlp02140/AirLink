@@ -7,10 +7,13 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.View
@@ -55,9 +58,40 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        fun openLocalFileOrFolder(context: Context, target: File): Boolean {
+        fun openAllFilesPermissionSettings(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
             try {
-                if (target.isFile) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:${context.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+            } catch (_: Exception) {
+                try {
+                    context.startActivity(
+                        Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                } catch (_: Exception) {}
+            }
+        }
+
+        fun openLocalFileOrFolder(context: Context, target: File, openFileDirectly: Boolean = false): Boolean {
+            try {
+                val scanDir = if (target.isFile) (target.parentFile ?: target) else target
+                val toScan = mutableListOf<String>()
+                if (target.isFile && target.exists()) toScan.add(target.absolutePath)
+                if (scanDir.isDirectory) {
+                    scanDir.listFiles()
+                        ?.filter { it.isFile && !it.name.endsWith(".airlink.tmp") }
+                        ?.sortedByDescending { it.lastModified() }
+                        ?.take(60)
+                        ?.forEach { toScan.add(it.absolutePath) }
+                }
+                if (toScan.isNotEmpty()) {
+                    MediaScannerConnection.scanFile(context, toScan.distinct().toTypedArray(), null, null)
+                }
+                if (openFileDirectly && target.isFile) {
                     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
                     val ext = target.extension.lowercase()
                     val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
@@ -68,19 +102,82 @@ class MainActivity : AppCompatActivity() {
                     context.startActivity(Intent.createChooser(intent, "选择应用打开").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     return true
                 }
-                // Try opening folder in Android system Files app via DocumentsContract URI
+
+                // Open the real Android System File Manager to the exact containing folder (showing ALL file types, not media-only)
+                val dir = if (target.isFile) (target.parentFile ?: target) else target
                 val extRoot = Environment.getExternalStorageDirectory().absolutePath
-                val rel = target.absolutePath.removePrefix(extRoot).trimStart('/')
+                val relDir = dir.absolutePath.removePrefix(extRoot).trimStart('/')
                 val docUri = DocumentsContract.buildDocumentUri(
                     "com.android.externalstorage.documents",
-                    "primary:$rel"
+                    "primary:$relDir"
                 )
-                val folderIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(docUri, "vnd.android.document/directory")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val toastText = if (target.isFile) {
+                    "已打开系统文件管理：/$relDir（文件：${target.name}）"
+                } else {
+                    "已打开系统文件管理：/${relDir.ifEmpty { "内部存储" }}"
                 }
-                context.startActivity(folderIntent)
-                return true
+
+                // 1. Prefer Android DocumentsUI / Files directly (displays ALL documents, apk, zip, images, videos)
+                val docUiPackages = listOf("com.google.android.documentsui", "com.android.documentsui")
+                for (pkg in docUiPackages) {
+                    try {
+                        val i = Intent(Intent.ACTION_VIEW).apply {
+                            setPackage(pkg)
+                            setDataAndType(docUri, "vnd.android.document/directory")
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(i)
+                        Handler(Looper.getMainLooper()).post {
+                            Toast.makeText(context, toastText, Toast.LENGTH_LONG).show()
+                        }
+                        return true
+                    } catch (_: Exception) {}
+                }
+
+                // 2. Generic DocumentsContract directory intent
+                try {
+                    val i = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(docUri, "vnd.android.document/directory")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(i)
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(context, toastText, Toast.LENGTH_LONG).show()
+                    }
+                    return true
+                } catch (_: Exception) {}
+
+                // 3. OEM File Manager packages (vivo / MIUI / ColorOS / Huawei)
+                val oemFileManagers = listOf(
+                    "com.android.filemanager",
+                    "com.vivo.filemanager",
+                    "com.coloros.filemanager",
+                    "com.mi.android.globalFileexplorer",
+                    "com.huawei.filemanager"
+                )
+                for (pkg in oemFileManagers) {
+                    try {
+                        val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+                        if (launch != null) {
+                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            context.startActivity(launch)
+                            Handler(Looper.getMainLooper()).post {
+                                Toast.makeText(context, toastText, Toast.LENGTH_LONG).show()
+                            }
+                            return true
+                        }
+                    } catch (_: Exception) {}
+                }
+
+                // 4. Fallback to system Downloads viewer
+                try {
+                    context.startActivity(
+                        Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    return true
+                } catch (_: Exception) {}
+
+                return false
             } catch (_: Exception) {
                 return false
             }
@@ -237,6 +334,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.post {
+                webView.evaluateJavascript("window.__airlinkOnResume && window.__airlinkOnResume()", null)
+            }
+        }
     }
 
     private fun exitCustomFullscreen() {

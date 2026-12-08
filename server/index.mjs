@@ -115,6 +115,7 @@ export async function startPeerNode(options = {}) {
     server: bound.server,
     async close() {
       discovery.stop();
+      bound.server.closeAllConnections?.();
       await new Promise((resolve) => bound.server.close(() => resolve()));
     },
   };

@@ -7,6 +7,7 @@ import { APP_VERSION, PROTOCOL_VERSION, REPO_URL } from './config.mjs';
 import { buildOfflineDocumentPreview } from './doc-preview.mjs';
 import {
   HttpError,
+  computeFileSha256,
   copyEntry,
   deleteEntry,
   guessMime,
@@ -220,8 +221,123 @@ async function mountWebDavWindows(host, port, token) {
   return {
     ok: false,
     unc,
-    message: `挂载失败（${hint || '未知错误'}）。请确认手机端已更新到 v1.2.0 且保持轻传在前台/后台运行，并位于同一局域网。`,
+    message: `挂载失败（${hint || '未知错误'}）。请确认手机端已更新到最新版且保持轻传在前台/后台运行，并位于同一局域网。`,
   };
+}
+
+async function collectFilesForPush(rootPath, relPaths) {
+  const out = [];
+  const walk = async (fullPath, relBase) => {
+    const st = await fsp.stat(fullPath);
+    if (st.isFile()) {
+      out.push({ fullPath, relPath: relBase.replace(/\\/g, '/'), size: st.size, mtimeMs: Math.round(st.mtimeMs) });
+    } else if (st.isDirectory()) {
+      const entries = await fsp.readdir(fullPath, { withFileTypes: true });
+      for (const e of entries) {
+        if (e.name.endsWith('.airlink.tmp')) continue;
+        await walk(path.join(fullPath, e.name), `${relBase}/${e.name}`);
+      }
+    }
+  };
+  for (const rp of relPaths) {
+    const resolved = resolveSafePath(rootPath, rp);
+    if (!fs.existsSync(resolved.fullPath)) continue;
+    const baseName = path.basename(resolved.fullPath);
+    await walk(resolved.fullPath, baseName);
+  }
+  return out;
+}
+
+function streamPushSingleFile({ fileItem, targetHost, targetPort, targetToken, senderName }) {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const startedAt = Date.now();
+      const sha256 = await computeFileSha256(fileItem.fullPath);
+      const qs = new URLSearchParams({
+        name: path.basename(fileItem.fullPath),
+        relPath: fileItem.relPath,
+        mtime: String(fileItem.mtimeMs),
+        sha256,
+        senderName,
+      });
+      const req = http.request(
+        {
+          host: targetHost,
+          port: Number(targetPort) || 52384,
+          path: `/api/v1/transfer/send?${qs.toString()}`,
+          method: 'POST',
+          agent: false,
+          headers: {
+            Authorization: `Bearer ${targetToken}`,
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(fileItem.size),
+            Connection: 'close',
+          },
+        },
+        (res) => {
+          let raw = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => { raw += c; });
+          res.on('end', () => {
+            try {
+              const data = JSON.parse(raw || '{}');
+              if (res.statusCode >= 200 && res.statusCode < 300) {
+                resolve({ ...data, sha256, durationMs: Math.max(1, Date.now() - startedAt) });
+              } else {
+                const err = new Error(data.error || `对方拒收 (${res.statusCode})`);
+                err.status = res.statusCode;
+                reject(err);
+              }
+            } catch {
+              reject(new Error(`对方响应异常 (${res.statusCode})`));
+            }
+          });
+        }
+      );
+      req.on('error', reject);
+      const rs = fs.createReadStream(fileItem.fullPath, { highWaterMark: 256 * 1024 });
+      rs.on('error', (err) => { req.destroy(err); reject(err); });
+      rs.pipe(req);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function streamPullSingleFile({ sourceHost, sourcePort, sourceToken, rootId, relPath, receiveDir }) {
+  return new Promise((resolve, reject) => {
+    const qs = new URLSearchParams({ root: rootId, path: relPath, download: '1' });
+    const req = http.get(
+      {
+        host: sourceHost,
+        port: Number(sourcePort) || 52384,
+        path: `/api/v1/fs/download?${qs.toString()}`,
+        agent: false,
+        headers: { Authorization: `Bearer ${sourceToken}`, Connection: 'close' },
+      },
+      async (res) => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          const err = new Error(`下载失败 (${res.statusCode})`);
+          err.status = res.statusCode;
+          reject(err);
+          return;
+        }
+        try {
+          const mtimeMs = Number(res.headers['x-file-mtime'] || 0);
+          const fileName = path.basename(relPath.replace(/\\/g, '/'));
+          const result = await streamUploadToPath(res, receiveDir, fileName, {
+            overwrite: false,
+            mtimeMs,
+          });
+          resolve(result);
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+    req.on('error', reject);
+  });
 }
 
 export function createPeerHttpServer({ configStore, discovery, webDir, embeddedWebAssets = null, httpPort }) {
@@ -796,6 +912,96 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
           } catch (err) {
             throw new HttpError(500, `打开目录选择器失败: ${err.message}`);
           }
+          return;
+        }
+
+        if (pathname === '/api/v1/local/push-to-peer' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const root = configStore.findRoot(body.rootId);
+          if (!root) throw new HttpError(404, '本机共享目录不存在');
+          const paths = Array.isArray(body.paths) ? body.paths : [];
+          if (paths.length === 0) throw new HttpError(400, '请选择至少一个文件或文件夹');
+          if (!body.targetHost || !body.targetToken) throw new HttpError(400, '请先选择已配对的目标设备');
+
+          const files = await collectFilesForPush(root.path, paths);
+          if (files.length === 0) throw new HttpError(400, '所选项目中没有可发送的文件');
+
+          let sentCount = 0;
+          const failed = [];
+          for (const f of files) {
+            try {
+              const resp = await streamPushSingleFile({
+                fileItem: f,
+                targetHost: body.targetHost,
+                targetPort: body.targetPort || 52384,
+                targetToken: body.targetToken,
+                senderName: configStore.state.deviceName,
+              });
+              configStore.recordTransfer({
+                direction: 'sent',
+                fileName: path.basename(f.fullPath),
+                relPath: resp.relPath || f.relPath,
+                savedPath: f.fullPath,
+                rootId: root.id,
+                mime: guessMime(f.fullPath),
+                size: f.size,
+                sha256: resp.sha256 || '',
+                verified: Boolean(resp.verified),
+                peerDeviceId: body.targetDeviceId || '',
+                peerName: body.targetName || body.targetHost,
+                durationMs: resp.durationMs || 1,
+              });
+              sentCount++;
+            } catch (err) {
+              if (err.status === 401) throw new HttpError(401, '与目标设备的配对凭证已失效，请重新配对');
+              failed.push({ file: f.relPath, error: err.message });
+            }
+          }
+          emitEvent('state_changed', { reason: 'push_completed', sentCount });
+          sendJson(res, 200, { ok: true, sentCount, totalFiles: files.length, failed });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/pull-from-peer' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const paths = Array.isArray(body.paths) ? body.paths : [];
+          if (paths.length === 0) throw new HttpError(400, '请选择要下载的文件');
+          if (!body.sourceHost || !body.sourceToken || !body.rootId) throw new HttpError(400, '缺少源设备信息');
+
+          let receivedCount = 0;
+          const failed = [];
+          for (const rel of paths) {
+            try {
+              const resFile = await streamPullSingleFile({
+                sourceHost: body.sourceHost,
+                sourcePort: body.sourcePort || 52384,
+                sourceToken: body.sourceToken,
+                rootId: body.rootId,
+                relPath: rel,
+                receiveDir: configStore.state.receiveDir,
+              });
+              const record = configStore.recordTransfer({
+                direction: 'received',
+                fileName: resFile.name,
+                relPath: resFile.path,
+                savedPath: resFile.fullPath,
+                rootId: 'receive',
+                mime: guessMime(resFile.name),
+                size: resFile.size,
+                sha256: resFile.sha256,
+                verified: true,
+                peerDeviceId: body.sourceDeviceId || '',
+                peerName: body.sourceName || body.sourceHost,
+                durationMs: resFile.durationMs,
+              });
+              emitEvent('transfer_received', record);
+              receivedCount++;
+            } catch (err) {
+              if (err.status === 401) throw new HttpError(401, '与目标设备的配对凭证已失效，请重新配对');
+              failed.push({ file: rel, error: err.message });
+            }
+          }
+          sendJson(res, 200, { ok: true, receivedCount, failed });
           return;
         }
 

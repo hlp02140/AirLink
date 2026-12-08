@@ -1,6 +1,9 @@
 package com.airlink.transfer
 
 import android.content.Context
+import android.media.MediaScannerConnection
+import android.os.Build
+import android.os.Environment
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
@@ -13,9 +16,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -51,7 +56,8 @@ class PeerHttpServer(
     private val discovery: UdpDiscovery,
     private var port: Int = PeerConfig.DEFAULT_HTTP_PORT,
     private val onOpenHotspot: () -> Unit,
-    private val onOpenLocalFile: (File) -> Boolean = { false }
+    private val onOpenLocalFile: (File, Boolean) -> Boolean = { _, _ -> false },
+    private val onRequestStoragePerm: () -> Unit = {}
 ) {
     private val executor = Executors.newCachedThreadPool()
     private val sseClients = CopyOnWriteArrayList<OutputStream>()
@@ -622,21 +628,208 @@ class PeerHttpServer(
                 onOpenHotspot()
                 sendJson(req, out, 200, JSONObject().put("ok", true).put("message", "正在打开手机热点设置"))
             }
+            req.path == "/api/v1/local/system/request-storage-perm" && req.method == "POST" -> {
+                onRequestStoragePerm()
+                sendJson(req, out, 200, JSONObject().put("ok", true))
+            }
             req.path == "/api/v1/local/system/open-folder" && req.method == "POST" -> {
                 val body = readJsonBody(req)
                 var targetPath = body.optString("path", "")
                 val transferId = body.optString("transferId", "")
+                val rootId = body.optString("rootId", "")
+                val relPath = body.optString("relPath", "")
                 val openFileDirectly = body.optBoolean("openFile", false)
                 if (targetPath.isBlank() && transferId.isNotBlank()) {
                     targetPath = config.transfers.firstOrNull { it.optString("id") == transferId }?.optString("savedPath", "") ?: ""
                 }
+                if (targetPath.isBlank() && rootId.isNotBlank()) {
+                    config.findRoot(rootId)?.let { r ->
+                        targetPath = resolveSafeFile(File(r.path), relPath).absolutePath
+                    }
+                }
                 if (targetPath.isBlank()) targetPath = config.receiveDir
                 var f = File(targetPath)
-                if (!openFileDirectly && f.isFile) {
-                    f = f.parentFile ?: f
+                if (!f.exists() && f.parentFile?.exists() == true) {
+                    f = f.parentFile!!
                 }
-                val opened = f.exists() && onOpenLocalFile(f)
+                val opened = f.exists() && onOpenLocalFile(f, openFileDirectly)
                 sendJson(req, out, 200, JSONObject().put("ok", opened).put("path", f.absolutePath).put("fallbackInApp", !opened))
+            }
+            req.path == "/api/v1/local/push-to-peer" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val root = config.findRoot(body.optString("rootId", "")) ?: throw HttpStatusException(404, "本机共享目录不存在")
+                val pathsArr = body.optJSONArray("paths") ?: throw HttpStatusException(400, "请选择至少一个文件或文件夹")
+                val targetHost = body.optString("targetHost", "").trim()
+                val targetPort = body.optInt("targetPort", PeerConfig.DEFAULT_HTTP_PORT)
+                val targetToken = body.optString("targetToken", "").trim()
+                val targetDeviceId = body.optString("targetDeviceId", "")
+                val targetName = body.optString("targetName", targetHost)
+                if (targetHost.isEmpty() || targetToken.isEmpty()) throw HttpStatusException(400, "请先选择已配对的目标设备")
+
+                val fileItems = mutableListOf<Pair<File, String>>()
+                fun walk(f: File, relBase: String) {
+                    if (f.isFile) {
+                        if (!f.name.endsWith(".airlink.tmp")) fileItems.add(f to relBase)
+                    } else if (f.isDirectory) {
+                        f.listFiles()?.forEach { child -> walk(child, "$relBase/${child.name}") }
+                    }
+                }
+                for (i in 0 until pathsArr.length()) {
+                    val rp = pathsArr.optString(i, "")
+                    if (rp.isBlank()) continue
+                    val target = resolveSafeFile(File(root.path), rp)
+                    if (target.exists()) walk(target, target.name)
+                }
+                if (fileItems.isEmpty()) throw HttpStatusException(400, "所选项目中没有可发送的文件")
+
+                var sentCount = 0
+                val failed = JSONArray()
+                for ((f, relOut) in fileItems) {
+                    try {
+                        val started = System.currentTimeMillis()
+                        val sha = computeFileSha256(f)
+                        val qName = URLEncoder.encode(f.name, "UTF-8").replace("+", "%20")
+                        val qRel = URLEncoder.encode(relOut, "UTF-8").replace("+", "%20")
+                        val qSender = URLEncoder.encode(config.deviceName, "UTF-8").replace("+", "%20")
+                        val url = URL("http://$targetHost:$targetPort/api/v1/transfer/send?name=$qName&relPath=$qRel&mtime=${f.lastModified()}&sha256=$sha&senderName=$qSender")
+                        val conn = (url.openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            doOutput = true
+                            connectTimeout = 10_000
+                            readTimeout = 0
+                            setFixedLengthStreamingMode(f.length())
+                            setRequestProperty("Authorization", "Bearer $targetToken")
+                            setRequestProperty("Content-Type", "application/octet-stream")
+                        }
+                        FileInputStream(f).use { fis ->
+                            conn.outputStream.use { os ->
+                                val buf = ByteArray(65536)
+                                while (true) {
+                                    val n = fis.read(buf)
+                                    if (n <= 0) break
+                                    os.write(buf, 0, n)
+                                }
+                                os.flush()
+                            }
+                        }
+                        val code = conn.responseCode
+                        val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader(Charsets.UTF_8)?.readText() ?: "{}"
+                        conn.disconnect()
+                        if (code == 401) throw HttpStatusException(401, "与目标设备的配对凭证已失效，请重新配对")
+                        if (code !in 200..299) throw IOException("对方拒收 ($code)")
+                        val respObj = try { JSONObject(respText) } catch (_: Exception) { JSONObject() }
+                        config.recordTransfer(JSONObject().apply {
+                            put("direction", "sent")
+                            put("fileName", f.name)
+                            put("relPath", respObj.optString("relPath", relOut))
+                            put("savedPath", f.absolutePath)
+                            put("rootId", root.id)
+                            put("mime", guessMime(f.name))
+                            put("size", f.length())
+                            put("sha256", sha)
+                            put("verified", respObj.optBoolean("verified", true))
+                            put("peerDeviceId", targetDeviceId)
+                            put("peerName", targetName)
+                            put("durationMs", maxOf(1L, System.currentTimeMillis() - started))
+                        })
+                        sentCount++
+                    } catch (e: HttpStatusException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failed.put(JSONObject().put("file", relOut).put("error", e.message ?: "发送失败"))
+                    }
+                }
+                emitEvent("state_changed", JSONObject().put("reason", "push_completed").put("sentCount", sentCount))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("sentCount", sentCount).put("totalFiles", fileItems.size).put("failed", failed))
+            }
+            req.path == "/api/v1/local/pull-from-peer" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val pathsArr = body.optJSONArray("paths") ?: throw HttpStatusException(400, "请选择要下载的文件")
+                val srcHost = body.optString("sourceHost", "").trim()
+                val srcPort = body.optInt("sourcePort", PeerConfig.DEFAULT_HTTP_PORT)
+                val srcToken = body.optString("sourceToken", "").trim()
+                val srcRoot = body.optString("rootId", "").trim()
+                val srcDevId = body.optString("sourceDeviceId", "")
+                val srcName = body.optString("sourceName", srcHost)
+                if (srcHost.isEmpty() || srcToken.isEmpty() || srcRoot.isEmpty()) throw HttpStatusException(400, "缺少源设备信息")
+
+                var receivedCount = 0
+                val failed = JSONArray()
+                for (i in 0 until pathsArr.length()) {
+                    val rp = pathsArr.optString(i, "")
+                    if (rp.isBlank()) continue
+                    try {
+                        val started = System.currentTimeMillis()
+                        val qRoot = URLEncoder.encode(srcRoot, "UTF-8").replace("+", "%20")
+                        val qPath = URLEncoder.encode(rp, "UTF-8").replace("+", "%20")
+                        val url = URL("http://$srcHost:$srcPort/api/v1/fs/download?root=$qRoot&path=$qPath&download=1")
+                        val conn = (url.openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 10_000
+                            readTimeout = 0
+                            setRequestProperty("Authorization", "Bearer $srcToken")
+                        }
+                        val code = conn.responseCode
+                        if (code == 401) {
+                            conn.disconnect()
+                            throw HttpStatusException(401, "与目标设备的配对凭证已失效，请重新配对")
+                        }
+                        if (code !in 200..299) {
+                            conn.disconnect()
+                            throw IOException("下载失败 ($code)")
+                        }
+                        val mtime = conn.getHeaderField("X-File-Mtime")?.toLongOrNull() ?: 0L
+                        val fileName = rp.substringAfterLast('/')
+                        val destRoot = File(config.receiveDir).apply { mkdirs() }
+                        val finalFile = deduplicate(resolveSafeFile(destRoot, fileName))
+                        val tmpFile = File(finalFile.parentFile, "airlink_tmp_${UUID.randomUUID().toString().take(8)}.airlink.tmp")
+                        val md = MessageDigest.getInstance("SHA-256")
+                        var total = 0L
+                        conn.inputStream.use { ins ->
+                            FileOutputStream(tmpFile).use { fos ->
+                                val buf = ByteArray(65536)
+                                while (true) {
+                                    val n = ins.read(buf)
+                                    if (n <= 0) break
+                                    fos.write(buf, 0, n)
+                                    md.update(buf, 0, n)
+                                    total += n
+                                }
+                                fos.flush()
+                            }
+                        }
+                        conn.disconnect()
+                        if (!tmpFile.renameTo(finalFile)) {
+                            tmpFile.copyTo(finalFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                        if (mtime > 0L) finalFile.setLastModified(mtime)
+                        val scannedMime = guessMime(finalFile.name).takeIf { it != "application/octet-stream" }
+                        MediaScannerConnection.scanFile(context, arrayOf(finalFile.absolutePath), scannedMime?.let { arrayOf(it) }, null)
+                        val sha = md.digest().joinToString("") { "%02x".format(it) }
+                        val rec = config.recordTransfer(JSONObject().apply {
+                            put("direction", "received")
+                            put("fileName", finalFile.name)
+                            put("relPath", finalFile.name)
+                            put("savedPath", finalFile.absolutePath)
+                            put("rootId", "receive")
+                            put("mime", guessMime(finalFile.name))
+                            put("size", total)
+                            put("sha256", sha)
+                            put("verified", true)
+                            put("peerDeviceId", srcDevId)
+                            put("peerName", srcName)
+                            put("durationMs", maxOf(1L, System.currentTimeMillis() - started))
+                        })
+                        emitEvent("transfer_received", rec)
+                        receivedCount++
+                    } catch (e: HttpStatusException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failed.put(JSONObject().put("file", rp).put("error", e.message ?: "下载失败"))
+                    }
+                }
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("receivedCount", receivedCount).put("failed", failed))
             }
             else -> throw HttpStatusException(404, "未知本机接口")
         }
@@ -1073,7 +1266,7 @@ class PeerHttpServer(
         val target = resolveSafeFile(rootDir, norm)
         target.parentFile?.mkdirs()
         val finalFile = if (overwrite) target else deduplicate(target)
-        val tmpFile = File(finalFile.parentFile, ".${finalFile.name}.${UUID.randomUUID().toString().take(8)}.airlink.tmp")
+        val tmpFile = File(finalFile.parentFile, "airlink_tmp_${UUID.randomUUID().toString().take(8)}.airlink.tmp")
 
         val digest = MessageDigest.getInstance("SHA-256")
         var totalWritten = 0L
@@ -1118,6 +1311,11 @@ class PeerHttpServer(
                 tmpFile.delete()
             }
             if (mtimeMs > 0L) finalFile.setLastModified(mtimeMs)
+            // Notify Android MediaStore immediately with explicit MIME so .docx/.pdf/.zip and media files appear instantly
+            try {
+                val scannedMime = guessMime(finalFile.name).takeIf { it != "application/octet-stream" }
+                MediaScannerConnection.scanFile(context, arrayOf(finalFile.absolutePath), scannedMime?.let { arrayOf(it) }, null)
+            } catch (_: Exception) {}
 
             val relFinal = finalFile.canonicalPath.removePrefix(rootDir.canonicalPath).trimStart(File.separatorChar).replace(File.separatorChar, '/')
             return JSONObject().apply {
@@ -1275,6 +1473,7 @@ class PeerHttpServer(
                 put("port", port)
                 put("localToken", config.localToken)
                 put("allowWrite", config.allowWrite)
+                put("hasAllFilesPermission", Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager())
                 put("mode", config.mode)
                 put("receiveDir", config.receiveDir)
                 put("exposeAllDrives", false)
@@ -1461,10 +1660,26 @@ class PeerHttpServer(
             "mp4" -> "video/mp4"
             "mov" -> "video/quicktime"
             "webm" -> "video/webm"
+            "mkv" -> "video/x-matroska"
+            "avi" -> "video/x-msvideo"
             "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "ogg" -> "audio/ogg"
             "wav" -> "audio/wav"
             "flac" -> "audio/flac"
             "pdf" -> "application/pdf"
+            "doc" -> "application/msword"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xls" -> "application/vnd.ms-excel"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "ppt" -> "application/vnd.ms-powerpoint"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "csv" -> "text/csv"
+            "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "apk" -> "application/vnd.android.package-archive"
             else -> "application/octet-stream"
         }
     }
