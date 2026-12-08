@@ -1,0 +1,403 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { startPeerNode } from '../server/index.mjs';
+import { renderQrSvg } from '../web/qr.js';
+import { IncrementalSha256, sha256Bytes } from '../web/sha256.js';
+
+function nodeSha256(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+async function runTests() {
+  console.log('=== 1. 纯 JS 离线 SHA-256 与二维码编码测试 ===');
+  for (const sample of [
+    Buffer.alloc(0),
+    Buffer.from('hello airlink', 'utf8'),
+    Buffer.from('无损互传测试中文内容-2026', 'utf8'),
+    crypto.randomBytes(2 * 1024 * 1024 + 137),
+  ]) {
+    const expected = nodeSha256(sample);
+    const actual = sha256Bytes(sample);
+    assert.equal(actual, expected, 'Pure-JS SHA-256 must match Node crypto');
+  }
+
+  // Test chunked incremental hashing matches single-shot
+  const bigBuf = crypto.randomBytes(300_000);
+  const inc = new IncrementalSha256();
+  for (let off = 0; off < bigBuf.length; off += 4099) {
+    inc.update(bigBuf.subarray(off, Math.min(bigBuf.length, off + 4099)));
+  }
+  assert.equal(inc.digestHex(), nodeSha256(bigBuf), 'Chunked IncrementalSha256 mismatch');
+
+  const qrUrlSvg = renderQrSvg('http://192.168.137.1:52384/?pair=testToken1234567890');
+  assert.ok(qrUrlSvg.startsWith('<svg') && qrUrlSvg.includes('<path d="M'), 'URL QR SVG invalid');
+  const qrWifiSvg = renderQrSvg('WIFI:T:WPA;S:AirLink-Hotspot;P:12345678;;');
+  assert.ok(qrWifiSvg.startsWith('<svg') && qrWifiSvg.includes('<path d="M'), 'Wi-Fi QR SVG invalid');
+  console.log('  [PASS] SHA-256 逐比特一致 & 离线二维码生成正常');
+
+  // Boot two isolated peer nodes on loopback
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'airlink-e2e-'));
+  const dirA = path.join(tmpBase, 'peerA');
+  const dirB = path.join(tmpBase, 'peerB');
+  const portA = 54381;
+  const portB = 54382;
+
+  const peerA = await startPeerNode({ port: portA, strictPort: true, name: 'Windows主机-A', dataDir: dirA });
+  const peerB = await startPeerNode({ port: portB, strictPort: true, name: '模拟设备-B', dataDir: dirB });
+
+  try {
+    console.log('=== 2. 鉴权边界与配对流程测试 ===');
+    // Unauthenticated call must fail with 401
+    const unauthRes = await fetch(`${peerB.localUrl}/api/v1/fs/roots`);
+    assert.equal(unauthRes.status, 401, 'Unpaired client must get 401');
+
+    // Wrong PIN must fail with 401
+    const wrongPinRes = await fetch(`${peerB.localUrl}/api/v1/pair/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: peerA.configStore.state.deviceId, deviceName: 'Windows主机-A', platform: 'windows', pin: '000000' }),
+    });
+    assert.equal(wrongPinRes.status, 401, 'Wrong PIN must fail');
+
+    // Correct 6-digit PIN succeeds immediately
+    const pinRes = await fetch(`${peerB.localUrl}/api/v1/pair/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: peerA.configStore.state.deviceId,
+        deviceName: 'Windows主机-A',
+        platform: 'windows',
+        pin: peerB.configStore.currentPin,
+        requestedPermission: 'write',
+      }),
+    });
+    assert.equal(pinRes.status, 200);
+    const pairAB = await pinRes.json();
+    assert.equal(pairAB.status, 'approved');
+    assert.ok(pairAB.token);
+    const tokenForB = pairAB.token;
+
+    // Interactive popup approval flow: Peer B requests to pair with Peer A (read-only first, then upgraded to write)
+    const popReqRes = await fetch(`${peerA.localUrl}/api/v1/pair/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: peerB.configStore.state.deviceId,
+        deviceName: '模拟设备-B',
+        platform: 'android',
+        requestedPermission: 'write',
+      }),
+    });
+    assert.equal(popReqRes.status, 202);
+    const popReq = await popReqRes.json();
+    assert.equal(popReq.status, 'pending');
+
+    // Peer A approves as READ-ONLY first
+    const approveRes = await fetch(`${peerA.localUrl}/api/v1/local/pair/respond`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: popReq.requestId, action: 'approve', permission: 'read' }),
+    });
+    assert.equal(approveRes.status, 200);
+
+    const statusRes = await fetch(`${peerA.localUrl}/api/v1/pair/status?requestId=${encodeURIComponent(popReq.requestId)}`);
+    const statusData = await statusRes.json();
+    assert.equal(statusData.status, 'approved');
+    assert.equal(statusData.permission, 'read');
+    const tokenForA = statusData.token;
+
+    // Read-only client can list roots, but CANNOT mkdir
+    const listRootsA = await fetch(`${peerA.localUrl}/api/v1/fs/roots`, {
+      headers: { Authorization: `Bearer ${tokenForA}` },
+    });
+    assert.equal(listRootsA.status, 200);
+    const roMkdir = await fetch(`${peerA.localUrl}/api/v1/fs/mkdir`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenForA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ root: 'receive', path: 'should-fail' }),
+    });
+    assert.equal(roMkdir.status, 403, 'Read-only client must be blocked from mkdir');
+
+    // Upgrade client B on A to write
+    await fetch(`${peerA.localUrl}/api/v1/local/clients/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: peerB.configStore.state.deviceId, permission: 'write' }),
+    });
+    console.log('  [PASS] 配对码授权、弹窗审批、只读隔离与权限升级全部通过');
+
+    console.log('=== 3. 无损二进制互传 + SHA-256 校验 + 防覆盖 + 损坏拦截 ===');
+    const originalPayload = crypto.randomBytes(2 * 1024 * 1024 + 54321);
+    const expectedSha = nodeSha256(originalPayload);
+    const originalMtime = Date.UTC(2025, 4, 18, 12, 30, 0);
+
+    // Corrupted hash must be rejected with 422
+    const badHashRes = await fetch(
+      `${peerB.localUrl}/api/v1/transfer/send?name=${encodeURIComponent('损坏测试.bin')}&sha256=${'0'.repeat(64)}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenForB}`, 'Content-Type': 'application/octet-stream' },
+        body: originalPayload.subarray(0, 1024),
+      }
+    );
+    assert.equal(badHashRes.status, 422, 'Mismatched SHA-256 must be rejected with 422');
+
+    // Genuine lossless transfer with Chinese filename and nested relative folder path
+    const sendRes = await fetch(
+      `${peerB.localUrl}/api/v1/transfer/send?name=${encodeURIComponent('无损原图.raw')}&relPath=${encodeURIComponent('相册备份/无损原图.raw')}&mtime=${originalMtime}&sha256=${expectedSha}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenForB}`, 'Content-Type': 'application/octet-stream' },
+        body: originalPayload,
+      }
+    );
+    assert.equal(sendRes.status, 200);
+    const sendData = await sendRes.json();
+    assert.equal(sendData.ok, true);
+    assert.equal(sendData.verified, true);
+    assert.equal(sendData.sha256, expectedSha);
+    assert.equal(sendData.size, originalPayload.length);
+    const savedBytes = fs.readFileSync(sendData.savedPath);
+    assert.equal(Buffer.compare(savedBytes, originalPayload), 0, 'Saved file must match byte-for-byte');
+    assert.ok(Math.abs(fs.statSync(sendData.savedPath).mtimeMs - originalMtime) < 2000, 'mtime should be preserved');
+
+    // Collision-safe duplicate upload must auto-rename rather than overwrite
+    const dupRes = await fetch(
+      `${peerB.localUrl}/api/v1/transfer/send?name=${encodeURIComponent('无损原图.raw')}&relPath=${encodeURIComponent('相册备份/无损原图.raw')}&sha256=${expectedSha}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenForB}`, 'Content-Type': 'application/octet-stream' },
+        body: originalPayload,
+      }
+    );
+    const dupData = await dupRes.json();
+    assert.equal(dupData.fileName, '无损原图 (1).raw');
+    console.log('  [PASS] 2MB+ 二进制原样无损传输、SHA-256 强制校验、时间保留与防覆盖通过');
+
+    console.log('=== 4. 双向无线文件管理 CRUD + Range 流式读取 + 防路径穿越 ===');
+    // Peer A creates folder, uploads text file, edits it, renames it, downloads range, copies & deletes on Peer B
+    const mkRes = await fetch(`${peerB.localUrl}/api/v1/fs/mkdir`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenForB}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ root: 'receive', path: '无线编辑目录' }),
+    });
+    assert.equal(mkRes.status, 200);
+
+    const noteContent = Buffer.from('第一行：原样文本\n第二行：无线修改测试', 'utf8');
+    const upRes = await fetch(
+      `${peerB.localUrl}/api/v1/fs/upload?root=receive&path=${encodeURIComponent('无线编辑目录/笔记.md')}&sha256=${nodeSha256(noteContent)}`,
+      {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${tokenForB}`, 'Content-Type': 'application/octet-stream' },
+        body: noteContent,
+      }
+    );
+    assert.equal(upRes.status, 200);
+
+    // Rename
+    const mvRes = await fetch(`${peerB.localUrl}/api/v1/fs/move`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenForB}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        root: 'receive',
+        fromPath: '无线编辑目录/笔记.md',
+        toPath: '无线编辑目录/已重命名笔记.md',
+      }),
+    });
+    assert.equal(mvRes.status, 200);
+
+    // Range download (HTTP 206)
+    const rangeRes = await fetch(
+      `${peerB.localUrl}/api/v1/fs/download?root=receive&path=${encodeURIComponent('相册备份/无损原图.raw')}`,
+      {
+        headers: { Authorization: `Bearer ${tokenForB}`, Range: 'bytes=100-199' },
+      }
+    );
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get('content-encoding'), 'identity');
+    const rangeChunk = Buffer.from(await rangeRes.arrayBuffer());
+    assert.equal(Buffer.compare(rangeChunk, originalPayload.subarray(100, 200)), 0);
+
+    // Path traversal attack must be blocked
+    const travRes = await fetch(
+      `${peerB.localUrl}/api/v1/fs/list?root=receive&path=${encodeURIComponent('../../Windows')}`,
+      { headers: { Authorization: `Bearer ${tokenForB}` } }
+    );
+    assert.equal(travRes.status, 403, 'Path traversal must be blocked');
+
+    // Deleting root must be blocked
+    const delRootRes = await fetch(`${peerB.localUrl}/api/v1/fs/delete?root=receive&path=`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${tokenForB}` },
+    });
+    assert.equal(delRootRes.status, 403, 'Deleting root must be blocked');
+
+    // Delete file succeeds
+    const delRes = await fetch(
+      `${peerB.localUrl}/api/v1/fs/delete?root=receive&path=${encodeURIComponent('无线编辑目录/已重命名笔记.md')}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${tokenForB}` } }
+    );
+    assert.equal(delRes.status, 200);
+
+    // Reverse direction: Peer B writes a file into Peer A now that B is upgraded to write
+    const revContent = Buffer.from('双向对等反向写入成功', 'utf8');
+    const revUp = await fetch(
+      `${peerA.localUrl}/api/v1/fs/upload?root=receive&path=${encodeURIComponent('反向写入.txt')}&sha256=${nodeSha256(revContent)}`,
+      {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${tokenForA}`, 'Content-Type': 'application/octet-stream' },
+        body: revContent,
+      }
+    );
+    assert.equal(revUp.status, 200);
+    console.log('  [PASS] 双向远程文件 CRUD、Range 流式读取与防路径穿越测试通过');
+
+    console.log('=== 5. WebDAV Class-2 挂载、离线文档预览与封面缩略图测试 ===');
+    // Root OPTIONS / & parent PROPFIND / & /dav/ required by Windows Explorer WebClient
+    const rootOpt = await fetch(`${peerB.localUrl}/`, { method: 'OPTIONS' });
+    assert.equal(rootOpt.status, 200);
+    assert.ok(rootOpt.headers.get('dav')?.includes('1'), 'Root OPTIONS must return DAV header');
+    const rootProp = await fetch(`${peerB.localUrl}/`, { method: 'PROPFIND', headers: { Depth: '0' } });
+    assert.equal(rootProp.status, 207);
+    const davParentProp = await fetch(`${peerB.localUrl}/dav/`, { method: 'PROPFIND', headers: { Depth: '0' } });
+    assert.equal(davParentProp.status, 207);
+
+    // Opening /webdav/ in browser HTML mode should show friendly HTML hint instead of raw JSON error
+    const browserDavGet = await fetch(`${peerB.localUrl}/webdav/`, { headers: { Accept: 'text/html' } });
+    assert.equal(browserDavGet.status, 200);
+    assert.ok((await browserDavGet.text()).includes('WebDAV'));
+
+    const davBase = `${peerB.localUrl}/dav/${tokenForB}`;
+    const davOpt = await fetch(`${davBase}/`, { method: 'OPTIONS' });
+    assert.equal(davOpt.status, 200);
+    assert.ok(davOpt.headers.get('dav')?.includes('1'));
+
+    const davProp = await fetch(`${davBase}/`, { method: 'PROPFIND', headers: { Depth: '1' } });
+    assert.equal(davProp.status, 207);
+    const propXml = await davProp.text();
+    assert.ok(propXml.includes('/receive/'));
+
+    const davMkcol = await fetch(`${davBase}/receive/webdav-dir`, { method: 'MKCOL' });
+    assert.equal(davMkcol.status, 201);
+
+    const davData = Buffer.from('webdav-lossless-bytes-\x00\xff\xfe');
+    const davPut = await fetch(`${davBase}/receive/webdav-dir/test.bin`, { method: 'PUT', body: davData });
+    assert.equal(davPut.status, 201);
+
+    // LOCK / UNLOCK / PROPPATCH used by Windows Explorer for editing files
+    const davLock = await fetch(`${davBase}/receive/webdav-dir/test.bin`, { method: 'LOCK' });
+    assert.equal(davLock.status, 200);
+    assert.ok(davLock.headers.get('lock-token')?.includes('opaquelocktoken:'));
+    const davUnlock = await fetch(`${davBase}/receive/webdav-dir/test.bin`, { method: 'UNLOCK' });
+    assert.equal(davUnlock.status, 204);
+    const davPatch = await fetch(`${davBase}/receive/webdav-dir/test.bin`, { method: 'PROPPATCH' });
+    assert.equal(davPatch.status, 207);
+
+    const davGet = await fetch(`${davBase}/receive/webdav-dir/test.bin`);
+    assert.equal(davGet.status, 200);
+    assert.equal(Buffer.compare(Buffer.from(await davGet.arrayBuffer()), davData), 0);
+
+    const davDel = await fetch(`${davBase}/receive/webdav-dir`, { method: 'DELETE' });
+    assert.equal(davDel.status, 204);
+
+    // Test CSV offline document preview & PNG thumbnail endpoint
+    const csvBuf = Buffer.from('姓名,分数\n张三,98\n李四,95', 'utf8');
+    await fetch(`${peerB.localUrl}/api/v1/fs/upload?root=receive&path=${encodeURIComponent('成绩单.csv')}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${tokenForB}`, 'Content-Type': 'application/octet-stream' },
+      body: csvBuf,
+    });
+    const docPrevRes = await fetch(`${peerB.localUrl}/api/v1/fs/preview-doc?root=receive&path=${encodeURIComponent('成绩单.csv')}`, {
+      headers: { Authorization: `Bearer ${tokenForB}` },
+    });
+    assert.equal(docPrevRes.status, 200);
+    const docPrev = await docPrevRes.json();
+    assert.equal(docPrev.kind, 'xlsx');
+    assert.equal(docPrev.sheets[0].rows[1][0], '张三');
+
+    const tinyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    await fetch(`${peerB.localUrl}/api/v1/fs/upload?root=receive&path=${encodeURIComponent('封面测试.png')}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${tokenForB}`, 'Content-Type': 'application/octet-stream' },
+      body: tinyPng,
+    });
+    const thumbRes = await fetch(`${peerB.localUrl}/api/v1/fs/thumb?root=receive&path=${encodeURIComponent('封面测试.png')}`, {
+      headers: { Authorization: `Bearer ${tokenForB}` },
+    });
+    assert.equal(thumbRes.status, 200);
+    assert.equal(thumbRes.headers.get('content-type'), 'image/png');
+
+    // Local transfer file stream endpoint on receiver
+    const localFileRes = await fetch(`${peerB.localUrl}/api/v1/local/transfer/file?id=${encodeURIComponent(sendData.transferId)}`);
+    assert.equal(localFileRes.status, 200);
+    assert.equal(Number(localFileRes.headers.get('x-file-size')), originalPayload.length);
+
+    // Test device deduplication & forget/prune APIs
+    await fetch(`${peerA.localUrl}/api/v1/local/trusted/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'old-vivo-uuid', deviceName: 'vivo V2307A', platform: 'android', host: '192.168.0.10', port: 52384, token: 'tok-old' }),
+    });
+    await fetch(`${peerA.localUrl}/api/v1/local/trusted/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'new-vivo-uuid', deviceName: 'vivo V2307A', platform: 'android', host: '192.168.0.10', port: 52384, token: 'tok-new' }),
+    });
+    const stAfterDedup = await (await fetch(`${peerA.localUrl}/api/v1/local/state`)).json();
+    const vivoEntries = stAfterDedup.trustedPeers.filter((p) => p.deviceName === 'vivo V2307A');
+    assert.equal(vivoEntries.length, 1, 'Duplicate deviceName + platform must be auto-merged to 1 entry');
+    assert.equal(vivoEntries[0].deviceId, 'new-vivo-uuid');
+
+    // Forget device API
+    await fetch(`${peerA.localUrl}/api/v1/local/peers/forget`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'new-vivo-uuid', alsoRevokeClient: true }),
+    });
+    const stAfterForget = await (await fetch(`${peerA.localUrl}/api/v1/local/state`)).json();
+    assert.equal(stAfterForget.trustedPeers.filter((p) => p.deviceName === 'vivo V2307A').length, 0);
+
+    // Verify mutual hard-delete unpair endpoint wipes credentials on target peer
+    const unpairPeerRes = await fetch(`${peerB.localUrl}/api/v1/pair/unpair`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenForB}` },
+    });
+    assert.equal(unpairPeerRes.status, 200);
+    const afterUnpair = await fetch(`${peerB.localUrl}/api/v1/fs/roots`, {
+      headers: { Authorization: `Bearer ${tokenForB}` },
+    });
+    assert.equal(afterUnpair.status, 401, 'Token must be rejected immediately after mutual unpair');
+
+    // Verify favicon & manifest are served properly
+    const favRes = await fetch(`${peerA.localUrl}/favicon.ico`);
+    assert.equal(favRes.status, 200);
+    const manRes = await fetch(`${peerA.localUrl}/manifest.json`);
+    assert.equal(manRes.status, 200);
+
+    // Revoke client token on Peer B -> must immediately lose access
+    await fetch(`${peerB.localUrl}/api/v1/local/clients/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: peerA.configStore.state.deviceId, revoke: true }),
+    });
+    const afterRevoke = await fetch(`${peerB.localUrl}/api/v1/fs/roots`, {
+      headers: { Authorization: `Bearer ${tokenForB}` },
+    });
+    assert.equal(afterRevoke.status, 401, 'Revoked token must immediately fail');
+    console.log('  [PASS] WebDAV Class-2、离线文档预览、缩略图封面与令牌实时撤销全部通过');
+
+    console.log('\n全部端到端测试通过 (5/5) ✓');
+  } finally {
+    await peerA.close();
+    await peerB.close();
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+}
+
+runTests().catch((err) => {
+  console.error('\n测试失败:', err);
+  process.exit(1);
+});

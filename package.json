@@ -1,0 +1,29 @@
+{
+  "name": "airlink-transfer",
+  "version": "1.3.0",
+  "description": "轻传 AirLink — 跨平台零压缩局域网/热点无损互传与无线文件管理",
+  "type": "module",
+  "license": "MIT",
+  "author": "hlp02140",
+  "homepage": "https://github.com/hlp02140/AirLink",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hlp02140/AirLink.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hlp02140/AirLink/issues"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "dev:peer2": "node server/index.mjs --port 52386 --name 测试节点-2 --data-dir .airlink-peer2",
+    "sync:web": "node scripts/sync-web.mjs",
+    "icons": "node scripts/generate-icons.mjs",
+    "build:win": "node scripts/build-windows.mjs",
+    "build:android": "node scripts/build-android.mjs",
+    "build:all": "node scripts/build-windows.mjs && node scripts/build-android.mjs",
+    "test": "node tests/e2e.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

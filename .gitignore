@@ -1,0 +1,22 @@
+# Build artifacts & release binaries (attached to GitHub Releases instead of git history)
+dist/
+.build-win/
+.airlink-peer*/
+node_modules/
+
+# Android build outputs & local environment
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+
+# Never commit private Android signing keystores
+*.jks
+*.keystore
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
