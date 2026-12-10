@@ -4,6 +4,12 @@ import fsp from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { APP_VERSION, PROTOCOL_VERSION, REPO_URL } from './config.mjs';
+import {
+  ChatStore,
+  deduplicateInDir,
+  extractClipboardMediaWindows,
+  inspectClipboardWindows,
+} from './chat-store.mjs';
 import { buildOfflineDocumentPreview } from './doc-preview.mjs';
 import {
   HttpError,
@@ -340,8 +346,140 @@ function streamPullSingleFile({ sourceHost, sourcePort, sourceToken, rootId, rel
   });
 }
 
+function postJsonToPeer({ host, port, path: reqPath, token, payload }) {
+  return new Promise((resolve, reject) => {
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    const req = http.request(
+      {
+        host,
+        port: Number(port) || 52384,
+        path: reqPath,
+        method: 'POST',
+        agent: false,
+        timeout: 10_000,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': String(body.length),
+          Connection: 'close',
+        },
+      },
+      (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { raw += c; });
+        res.on('end', () => {
+          let data = {};
+          try { data = JSON.parse(raw || '{}'); } catch {}
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            resolve(data);
+          } else {
+            const err = new Error(data.error || `同步失败 (${res.statusCode})`);
+            err.status = res.statusCode;
+            reject(err);
+          }
+        });
+      }
+    );
+    req.on('timeout', () => { req.destroy(new Error('连接对方设备超时')); });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+function streamPushChatFileToPeer({
+  filePath,
+  fileName,
+  sha256,
+  mtimeMs,
+  chatId,
+  chatName,
+  messageId,
+  senderDeviceId,
+  senderName,
+  targetHost,
+  targetPort,
+  targetToken,
+}) {
+  return new Promise((resolve, reject) => {
+    try {
+      const st = fs.statSync(filePath);
+      const qs = new URLSearchParams({
+        chatId,
+        chatName,
+        name: fileName,
+        mtime: String(Math.round(mtimeMs || st.mtimeMs)),
+        sha256: sha256 || '',
+        messageId,
+        senderDeviceId,
+        senderName,
+      });
+      const req = http.request(
+        {
+          host: targetHost,
+          port: Number(targetPort) || 52384,
+          path: `/api/v1/chat/incoming/file?${qs.toString()}`,
+          method: 'POST',
+          agent: false,
+          headers: {
+            Authorization: `Bearer ${targetToken}`,
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(st.size),
+            Connection: 'close',
+          },
+        },
+        (res) => {
+          let raw = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => { raw += c; });
+          res.on('end', () => {
+            let data = {};
+            try { data = JSON.parse(raw || '{}'); } catch {}
+            if (res.statusCode >= 200 && res.statusCode < 300) {
+              resolve(data);
+            } else {
+              const err = new Error(data.error || `对方拒收 (${res.statusCode})`);
+              err.status = res.statusCode;
+              reject(err);
+            }
+          });
+        }
+      );
+      req.on('error', reject);
+      const rs = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
+      rs.on('error', (err) => { req.destroy(err); reject(err); });
+      rs.pipe(req);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function collectFilesFromAbsolutePaths(absPaths) {
+  const out = [];
+  const walk = async (fullPath) => {
+    const st = await fsp.stat(fullPath);
+    if (st.isFile()) {
+      if (!path.basename(fullPath).endsWith('.airlink.tmp')) {
+        out.push({ fullPath, name: path.basename(fullPath), size: st.size, mtimeMs: Math.round(st.mtimeMs) });
+      }
+    } else if (st.isDirectory()) {
+      const entries = await fsp.readdir(fullPath, { withFileTypes: true });
+      for (const e of entries) {
+        if (e.name.endsWith('.airlink.tmp')) continue;
+        await walk(path.join(fullPath, e.name));
+      }
+    }
+  };
+  for (const p of absPaths) {
+    if (fs.existsSync(p)) await walk(p);
+  }
+  return out;
+}
+
 export function createPeerHttpServer({ configStore, discovery, webDir, embeddedWebAssets = null, httpPort }) {
   const sseClients = new Set();
+  const chatStore = new ChatStore(() => configStore.state.receiveDir);
 
   function emitEvent(eventName, data) {
     const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -1005,16 +1143,499 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
           return;
         }
 
+        // ---------------- Chat Assistant (File Transfer Helper) Local APIs ----------------
+
+        if (pathname === '/api/v1/local/chats' && method === 'GET') {
+          sendJson(res, 200, { ok: true, ...chatStore.listDialogs() });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/create' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const dialog = chatStore.createDialog(body.name);
+          emitEvent('chat_updated', { reason: 'created', chatId: dialog.id });
+          sendJson(res, 200, { ok: true, dialog });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/rename' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const dialog = chatStore.renameDialog(body.chatId, body.name);
+          emitEvent('chat_updated', { reason: 'renamed', chatId: dialog.id });
+          sendJson(res, 200, { ok: true, dialog });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/delete' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const ids = Array.isArray(body.chatIds) ? body.chatIds : body.chatId ? [body.chatId] : [];
+          const result = chatStore.deleteDialogs(ids);
+          emitEvent('chat_updated', { reason: 'deleted', deletedCount: result.deletedCount });
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/messages' && method === 'GET') {
+          const chatId = url.searchParams.get('chatId') || '';
+          const data = chatStore.getMessages(chatId);
+          sendJson(res, 200, { ok: true, ...data });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/send-text' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const text = String(body.text || '').trim();
+          if (!text) throw new HttpError(400, '消息内容不能为空');
+          const dialog = chatStore.findDialog(body.chatId);
+          if (!dialog) throw new HttpError(404, '未找到该对话框');
+          const targetPeer = body.targetPeer || null;
+
+          const { message } = chatStore.appendMessage(dialog.id, {
+            kind: 'text',
+            direction: 'sent',
+            senderDeviceId: configStore.state.deviceId,
+            senderName: configStore.state.deviceName,
+            peerDeviceId: targetPeer?.deviceId || '',
+            peerName: targetPeer?.deviceName || '',
+            synced: false,
+            text,
+          });
+
+          let synced = false;
+          let syncError = '';
+          let authExpired = false;
+          if (targetPeer?.host && targetPeer?.token) {
+            try {
+              await postJsonToPeer({
+                host: targetPeer.host,
+                port: targetPeer.port || 52384,
+                path: '/api/v1/chat/incoming/text',
+                token: targetPeer.token,
+                payload: {
+                  chatId: dialog.id,
+                  chatName: dialog.name,
+                  messageId: message.id,
+                  text,
+                  senderDeviceId: configStore.state.deviceId,
+                  senderName: configStore.state.deviceName,
+                  timestamp: message.timestamp,
+                },
+              });
+              synced = true;
+              message.synced = true;
+              chatStore.updateMessageSync(dialog.id, message.id, {
+                synced: true,
+                peerDeviceId: targetPeer.deviceId,
+                peerName: targetPeer.deviceName,
+              });
+            } catch (err) {
+              syncError = err.message;
+              if (err.status === 401) authExpired = true;
+            }
+          }
+
+          emitEvent('chat_updated', { reason: 'message_sent', chatId: dialog.id, messageId: message.id });
+          sendJson(res, 200, { ok: true, message, synced, syncError, authExpired });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/send-file' && (method === 'POST' || method === 'PUT')) {
+          const chatId = url.searchParams.get('chatId') || '';
+          const dialog = chatStore.findDialog(chatId);
+          if (!dialog) throw new HttpError(404, '未找到该对话框');
+          const rawName = url.searchParams.get('name') || 'unnamed.bin';
+          const expectedSha256 = url.searchParams.get('sha256') || req.headers['x-file-sha256'] || '';
+          const mtimeMs = Number(url.searchParams.get('mtime') || req.headers['x-file-mtime'] || 0);
+          const targetHost = (url.searchParams.get('targetHost') || '').trim();
+          const targetPort = Number(url.searchParams.get('targetPort') || 52384);
+          const targetToken = (url.searchParams.get('targetToken') || '').trim();
+          const targetDeviceId = url.searchParams.get('targetDeviceId') || '';
+          const targetName = url.searchParams.get('targetName') || targetHost;
+
+          fs.mkdirSync(dialog.folderPath, { recursive: true });
+          const saved = await streamUploadToPath(req, dialog.folderPath, path.basename(rawName), {
+            overwrite: false,
+            expectedSha256,
+            mtimeMs,
+          });
+          const { message } = chatStore.appendMessage(dialog.id, {
+            kind: 'file',
+            direction: 'sent',
+            senderDeviceId: configStore.state.deviceId,
+            senderName: configStore.state.deviceName,
+            peerDeviceId: targetDeviceId,
+            peerName: targetName,
+            synced: false,
+            fileName: saved.name,
+            size: saved.size,
+            mime: guessMime(saved.name),
+            sha256: saved.sha256,
+            verified: saved.verified || Boolean(saved.sha256),
+          });
+
+          let synced = false;
+          let syncError = '';
+          let authExpired = false;
+          if (targetHost && targetToken) {
+            try {
+              await streamPushChatFileToPeer({
+                filePath: saved.fullPath,
+                fileName: saved.name,
+                sha256: saved.sha256,
+                mtimeMs: saved.mtimeMs,
+                chatId: dialog.id,
+                chatName: dialog.name,
+                messageId: message.id,
+                senderDeviceId: configStore.state.deviceId,
+                senderName: configStore.state.deviceName,
+                targetHost,
+                targetPort,
+                targetToken,
+              });
+              synced = true;
+              message.synced = true;
+              chatStore.updateMessageSync(dialog.id, message.id, {
+                synced: true,
+                peerDeviceId: targetDeviceId,
+                peerName: targetName,
+              });
+            } catch (err) {
+              syncError = err.message;
+              if (err.status === 401) authExpired = true;
+            }
+          }
+
+          emitEvent('chat_updated', { reason: 'file_sent', chatId: dialog.id, messageId: message.id });
+          sendJson(res, 200, { ok: true, message, synced, syncError, authExpired });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/sync-message' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const { dialog, messages } = chatStore.getMessages(body.chatId);
+          const msg = messages.find((m) => m.id === body.messageId);
+          if (!msg) throw new HttpError(404, '未找到该条消息');
+          const tp = body.targetPeer || {};
+          if (!tp.host || !tp.token) throw new HttpError(400, '请先选择已配对的在线目标设备');
+
+          if (msg.kind === 'text') {
+            await postJsonToPeer({
+              host: tp.host,
+              port: tp.port || 52384,
+              path: '/api/v1/chat/incoming/text',
+              token: tp.token,
+              payload: {
+                chatId: dialog.id,
+                chatName: dialog.name,
+                messageId: msg.id,
+                text: msg.text,
+                senderDeviceId: configStore.state.deviceId,
+                senderName: configStore.state.deviceName,
+                timestamp: msg.timestamp,
+              },
+            });
+          } else {
+            const { fullPath } = chatStore.resolveDialogFile(dialog.id, msg.fileName);
+            if (!fs.existsSync(fullPath)) throw new HttpError(404, '本地文件已被移动或删除');
+            const sha = msg.sha256 || (await computeFileSha256(fullPath));
+            await streamPushChatFileToPeer({
+              filePath: fullPath,
+              fileName: msg.fileName,
+              sha256: sha,
+              mtimeMs: fs.statSync(fullPath).mtimeMs,
+              chatId: dialog.id,
+              chatName: dialog.name,
+              messageId: msg.id,
+              senderDeviceId: configStore.state.deviceId,
+              senderName: configStore.state.deviceName,
+              targetHost: tp.host,
+              targetPort: tp.port || 52384,
+              targetToken: tp.token,
+            });
+          }
+          chatStore.updateMessageSync(dialog.id, msg.id, {
+            synced: true,
+            peerDeviceId: tp.deviceId || '',
+            peerName: tp.deviceName || tp.host,
+          });
+          emitEvent('chat_updated', { reason: 'message_synced', chatId: dialog.id, messageId: msg.id });
+          sendJson(res, 200, { ok: true, synced: true });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/delete-message' && method === 'POST') {
+          const body = await readJsonBody(req);
+          chatStore.deleteMessage(body.chatId, body.messageId);
+          emitEvent('chat_updated', { reason: 'message_deleted', chatId: body.chatId });
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/open-folder' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const dialog = chatStore.findDialog(body.chatId);
+          if (!dialog) throw new HttpError(404, '未找到该对话框');
+          fs.mkdirSync(dialog.folderPath, { recursive: true });
+          let target = dialog.folderPath;
+          let selectFile = false;
+          if (body.fileName) {
+            const { fullPath } = chatStore.resolveDialogFile(dialog.id, body.fileName);
+            if (fs.existsSync(fullPath)) {
+              target = fullPath;
+              selectFile = true;
+            }
+          }
+          const ok = openExplorerPathWindows(target, selectFile);
+          sendJson(res, 200, { ok, path: target });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/file' && (method === 'GET' || method === 'HEAD')) {
+          const chatId = url.searchParams.get('chatId') || '';
+          const fileName = url.searchParams.get('fileName') || '';
+          const { fullPath } = chatStore.resolveDialogFile(chatId, fileName);
+          await streamDownload(req, res, fullPath, { forceDownload: url.searchParams.get('download') === '1' });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/thumb' && method === 'GET') {
+          const chatId = url.searchParams.get('chatId') || '';
+          const fileName = url.searchParams.get('fileName') || '';
+          const { fullPath } = chatStore.resolveDialogFile(chatId, fileName);
+          if (!fs.existsSync(fullPath)) throw new HttpError(404, '文件不存在');
+          await streamDownload(req, res, fullPath, { forceDownload: false });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/preview-doc' && method === 'GET') {
+          const chatId = url.searchParams.get('chatId') || '';
+          const fileName = url.searchParams.get('fileName') || '';
+          const { fullPath } = chatStore.resolveDialogFile(chatId, fileName);
+          const preview = await buildOfflineDocumentPreview(fullPath);
+          sendJson(res, 200, preview);
+          return;
+        }
+
+        if (pathname === '/api/v1/local/clipboard/inspect' && method === 'GET') {
+          const info = await inspectClipboardWindows();
+          sendJson(res, 200, { ok: true, ...info });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/chats/send-clipboard' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const dialog = chatStore.findDialog(body.chatId);
+          if (!dialog) throw new HttpError(404, '未找到该对话框');
+          const tp = body.targetPeer || null;
+          fs.mkdirSync(dialog.folderPath, { recursive: true });
+
+          const clip = await extractClipboardMediaWindows(dialog.folderPath);
+          if (clip.kind === 'empty') {
+            throw new HttpError(400, '系统剪贴板为空，请先复制文字、图片、视频、音频或任意文件');
+          }
+
+          const createdMessages = [];
+          let syncedCount = 0;
+          const syncErrors = [];
+          let authExpired = false;
+
+          if (clip.kind === 'text') {
+            const { message } = chatStore.appendMessage(dialog.id, {
+              kind: 'text',
+              direction: 'sent',
+              senderDeviceId: configStore.state.deviceId,
+              senderName: configStore.state.deviceName,
+              peerDeviceId: tp?.deviceId || '',
+              peerName: tp?.deviceName || '',
+              synced: false,
+              text: clip.text,
+            });
+            if (tp?.host && tp?.token) {
+              try {
+                await postJsonToPeer({
+                  host: tp.host,
+                  port: tp.port || 52384,
+                  path: '/api/v1/chat/incoming/text',
+                  token: tp.token,
+                  payload: {
+                    chatId: dialog.id,
+                    chatName: dialog.name,
+                    messageId: message.id,
+                    text: clip.text,
+                    senderDeviceId: configStore.state.deviceId,
+                    senderName: configStore.state.deviceName,
+                    timestamp: message.timestamp,
+                  },
+                });
+                message.synced = true;
+                syncedCount++;
+                chatStore.updateMessageSync(dialog.id, message.id, { synced: true, peerDeviceId: tp.deviceId, peerName: tp.deviceName });
+              } catch (err) {
+                syncErrors.push(err.message);
+                if (err.status === 401) authExpired = true;
+              }
+            }
+            createdMessages.push(message);
+          } else {
+            const filesToRecord = [];
+            if (clip.kind === 'files') {
+              const expanded = await collectFilesFromAbsolutePaths(clip.paths || []);
+              for (const src of expanded) {
+                const dest = deduplicateInDir(dialog.folderPath, src.name);
+                await fsp.copyFile(src.fullPath, dest.fullPath);
+                if (src.mtimeMs > 0) {
+                  const dt = new Date(src.mtimeMs);
+                  await fsp.utimes(dest.fullPath, dt, dt).catch(() => {});
+                }
+                filesToRecord.push({ fileName: dest.fileName, fullPath: dest.fullPath, size: src.size, mtimeMs: src.mtimeMs });
+              }
+            } else if (clip.fullPath && fs.existsSync(clip.fullPath)) {
+              const st = fs.statSync(clip.fullPath);
+              filesToRecord.push({ fileName: clip.fileName, fullPath: clip.fullPath, size: st.size, mtimeMs: Math.round(st.mtimeMs) });
+            }
+
+            if (filesToRecord.length === 0) {
+              throw new HttpError(400, '剪贴板所选目录中没有可发送的文件');
+            }
+
+            for (const f of filesToRecord) {
+              const sha256 = await computeFileSha256(f.fullPath);
+              const { message } = chatStore.appendMessage(dialog.id, {
+                kind: 'file',
+                direction: 'sent',
+                senderDeviceId: configStore.state.deviceId,
+                senderName: configStore.state.deviceName,
+                peerDeviceId: tp?.deviceId || '',
+                peerName: tp?.deviceName || '',
+                synced: false,
+                fileName: f.fileName,
+                size: f.size,
+                mime: guessMime(f.fileName),
+                sha256,
+                verified: true,
+              });
+              if (tp?.host && tp?.token) {
+                try {
+                  await streamPushChatFileToPeer({
+                    filePath: f.fullPath,
+                    fileName: f.fileName,
+                    sha256,
+                    mtimeMs: f.mtimeMs,
+                    chatId: dialog.id,
+                    chatName: dialog.name,
+                    messageId: message.id,
+                    senderDeviceId: configStore.state.deviceId,
+                    senderName: configStore.state.deviceName,
+                    targetHost: tp.host,
+                    targetPort: tp.port || 52384,
+                    targetToken: tp.token,
+                  });
+                  message.synced = true;
+                  syncedCount++;
+                  chatStore.updateMessageSync(dialog.id, message.id, { synced: true, peerDeviceId: tp.deviceId, peerName: tp.deviceName });
+                } catch (err) {
+                  syncErrors.push(`${f.fileName}: ${err.message}`);
+                  if (err.status === 401) authExpired = true;
+                }
+              }
+              createdMessages.push(message);
+            }
+          }
+
+          emitEvent('chat_updated', { reason: 'clipboard_sent', chatId: dialog.id, count: createdMessages.length });
+          sendJson(res, 200, {
+            ok: true,
+            kind: clip.kind,
+            count: createdMessages.length,
+            messages: createdMessages,
+            syncedCount,
+            syncErrors,
+            authExpired,
+          });
+          return;
+        }
+
         throw new HttpError(404, '未知的本机接口');
       }
 
-      // Authorized Peer APIs (/api/v1/fs/* and /api/v1/transfer/*)
-      if (pathname.startsWith('/api/v1/fs/') || pathname.startsWith('/api/v1/transfer/')) {
+      // Authorized Peer APIs (/api/v1/fs/*, /api/v1/transfer/*, and /api/v1/chat/*)
+      if (pathname.startsWith('/api/v1/fs/') || pathname.startsWith('/api/v1/transfer/') || pathname.startsWith('/api/v1/chat/')) {
         const caller = resolveCallerPermission(req, url);
         if (caller.permission === 'none') {
           throw new HttpError(401, '未授权访问，请先与该设备完成配对');
         }
         const canWrite = caller.permission === 'write' && configStore.state.allowWrite;
+
+        if (pathname === '/api/v1/chat/incoming/text' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const text = String(body.text || '').trim();
+          if (!text) throw new HttpError(400, '空消息');
+          const dialog = chatStore.getOrCreateDialogForIncoming(body.chatId, body.chatName);
+          const { message } = chatStore.appendMessage(dialog.id, {
+            id: body.messageId,
+            kind: 'text',
+            direction: 'received',
+            senderDeviceId: body.senderDeviceId || caller.client?.deviceId || '',
+            senderName: body.senderName || caller.client?.deviceName || '已配对设备',
+            peerDeviceId: body.senderDeviceId || caller.client?.deviceId || '',
+            peerName: body.senderName || caller.client?.deviceName || '已配对设备',
+            synced: true,
+            timestamp: Number(body.timestamp) || Date.now(),
+            text,
+          });
+          emitEvent('chat_updated', {
+            reason: 'incoming_text',
+            chatId: dialog.id,
+            chatName: dialog.name,
+            senderName: message.senderName,
+            preview: text.slice(0, 48),
+          });
+          sendJson(res, 200, { ok: true, chatId: dialog.id, message });
+          return;
+        }
+
+        if (pathname === '/api/v1/chat/incoming/file' && (method === 'POST' || method === 'PUT')) {
+          const chatId = url.searchParams.get('chatId') || '';
+          const chatName = url.searchParams.get('chatName') || '文件传输助手';
+          const rawName = url.searchParams.get('name') || 'unnamed.bin';
+          const expectedSha256 = url.searchParams.get('sha256') || req.headers['x-file-sha256'] || '';
+          const mtimeMs = Number(url.searchParams.get('mtime') || req.headers['x-file-mtime'] || 0);
+          const messageId = url.searchParams.get('messageId') || '';
+          const senderDeviceId = url.searchParams.get('senderDeviceId') || caller.client?.deviceId || '';
+          const senderName = url.searchParams.get('senderName') || caller.client?.deviceName || '已配对设备';
+
+          const dialog = chatStore.getOrCreateDialogForIncoming(chatId, chatName);
+          fs.mkdirSync(dialog.folderPath, { recursive: true });
+          const saved = await streamUploadToPath(req, dialog.folderPath, path.basename(rawName), {
+            overwrite: false,
+            expectedSha256,
+            mtimeMs,
+          });
+          const { message } = chatStore.appendMessage(dialog.id, {
+            id: messageId,
+            kind: 'file',
+            direction: 'received',
+            senderDeviceId,
+            senderName,
+            peerDeviceId: senderDeviceId,
+            peerName: senderName,
+            synced: true,
+            fileName: saved.name,
+            size: saved.size,
+            mime: guessMime(saved.name),
+            sha256: saved.sha256,
+            verified: saved.verified,
+          });
+          emitEvent('chat_updated', {
+            reason: 'incoming_file',
+            chatId: dialog.id,
+            chatName: dialog.name,
+            senderName,
+            preview: `[文件] ${saved.name}`,
+          });
+          sendJson(res, 200, { ok: true, chatId: dialog.id, message });
+          return;
+        }
 
         if (pathname === '/api/v1/fs/roots' && method === 'GET') {
           sendJson(res, 200, {

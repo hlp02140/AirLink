@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const PROTOCOL_VERSION = 'airlink-v1';
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.5.0';
 export const REPO_URL = 'https://github.com/hlp02140/AirLink';
 export const DEFAULT_HTTP_PORT = 52384;
 export const DISCOVERY_UDP_PORT = 52385;

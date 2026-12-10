@@ -61,6 +61,7 @@ class PeerHttpServer(
 ) {
     private val executor = Executors.newCachedThreadPool()
     private val sseClients = CopyOnWriteArrayList<OutputStream>()
+    private val chatStore = ChatStore(context, config)
     private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
 
@@ -439,11 +440,15 @@ class PeerHttpServer(
             }
 
             // Authorized Peer APIs
-            if (req.path.startsWith("/api/v1/fs/") || req.path.startsWith("/api/v1/transfer/")) {
+            if (req.path.startsWith("/api/v1/fs/") || req.path.startsWith("/api/v1/transfer/") || req.path.startsWith("/api/v1/chat/")) {
                 val caller = resolveCaller(req)
                 if (caller.permission == "none") throw HttpStatusException(401, "未授权访问，请先配对")
                 val canWrite = caller.permission == "write" && config.allowWrite
-                handlePeerFsAndTransfer(req, out, caller, canWrite)
+                if (req.path.startsWith("/api/v1/chat/")) {
+                    handlePeerChatIncoming(req, out, caller)
+                } else {
+                    handlePeerFsAndTransfer(req, out, caller, canWrite)
+                }
                 return false
             }
 
@@ -831,7 +836,457 @@ class PeerHttpServer(
                 }
                 sendJson(req, out, 200, JSONObject().put("ok", true).put("receivedCount", receivedCount).put("failed", failed))
             }
+            req.path == "/api/v1/local/chats" && req.method == "GET" -> {
+                sendJson(req, out, 200, chatStore.listDialogsJson())
+            }
+            req.path == "/api/v1/local/chats/create" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val dialog = chatStore.createDialog(body.optString("name", ""))
+                emitEvent("chat_updated", JSONObject().put("reason", "created").put("chatId", dialog.getString("id")))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("dialog", dialog))
+            }
+            req.path == "/api/v1/local/chats/rename" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val dialog = chatStore.renameDialog(body.optString("chatId", ""), body.optString("name", ""))
+                emitEvent("chat_updated", JSONObject().put("reason", "renamed").put("chatId", dialog.getString("id")))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("dialog", dialog))
+            }
+            req.path == "/api/v1/local/chats/delete" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val ids = mutableListOf<String>()
+                body.optJSONArray("chatIds")?.let { arr ->
+                    for (i in 0 until arr.length()) ids.add(arr.optString(i, ""))
+                }
+                if (ids.isEmpty() && body.has("chatId")) ids.add(body.optString("chatId", ""))
+                val deletedCount = chatStore.deleteDialogs(ids)
+                emitEvent("chat_updated", JSONObject().put("reason", "deleted").put("deletedCount", deletedCount))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("deletedCount", deletedCount))
+            }
+            req.path == "/api/v1/local/chats/messages" && req.method == "GET" -> {
+                val chatId = req.query["chatId"] ?: ""
+                sendJson(req, out, 200, chatStore.getMessagesJson(chatId))
+            }
+            req.path == "/api/v1/local/chats/send-text" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val text = body.optString("text", "").trim()
+                if (text.isEmpty()) throw HttpStatusException(400, "消息内容不能为空")
+                val meta = chatStore.findDialog(body.optString("chatId", "")) ?: throw HttpStatusException(404, "未找到该对话框")
+                val tp = body.optJSONObject("targetPeer")
+                val (_, message) = chatStore.appendMessage(meta.id, JSONObject().apply {
+                    put("kind", "text")
+                    put("direction", "sent")
+                    put("senderDeviceId", config.deviceId)
+                    put("senderName", config.deviceName)
+                    put("peerDeviceId", tp?.optString("deviceId", "") ?: "")
+                    put("peerName", tp?.optString("deviceName", "") ?: "")
+                    put("synced", false)
+                    put("text", text)
+                })
+                var synced = false
+                var syncError = ""
+                var authExpired = false
+                val tHost = tp?.optString("host", "")?.trim() ?: ""
+                val tToken = tp?.optString("token", "")?.trim() ?: ""
+                if (tHost.isNotEmpty() && tToken.isNotEmpty()) {
+                    try {
+                        postJsonToPeer(
+                            tHost,
+                            tp?.optInt("port", PeerConfig.DEFAULT_HTTP_PORT) ?: PeerConfig.DEFAULT_HTTP_PORT,
+                            "/api/v1/chat/incoming/text",
+                            tToken,
+                            JSONObject().apply {
+                                put("chatId", meta.id)
+                                put("chatName", meta.name)
+                                put("messageId", message.getString("id"))
+                                put("text", text)
+                                put("senderDeviceId", config.deviceId)
+                                put("senderName", config.deviceName)
+                                put("timestamp", message.getLong("timestamp"))
+                            }
+                        )
+                        synced = true
+                        message.put("synced", true)
+                        chatStore.updateMessageSync(meta.id, message.getString("id"), true, tp?.optString("deviceId", "") ?: "", tp?.optString("deviceName", "") ?: "")
+                    } catch (e: HttpStatusException) {
+                        syncError = e.message ?: "同步失败"
+                        if (e.status == 401) authExpired = true
+                    } catch (e: Exception) {
+                        syncError = e.message ?: "同步失败"
+                    }
+                }
+                emitEvent("chat_updated", JSONObject().put("reason", "message_sent").put("chatId", meta.id).put("messageId", message.getString("id")))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("message", message).put("synced", synced).put("syncError", syncError).put("authExpired", authExpired))
+            }
+            req.path == "/api/v1/local/chats/send-file" && (req.method == "POST" || req.method == "PUT") -> {
+                val chatId = req.query["chatId"] ?: ""
+                val meta = chatStore.findDialog(chatId) ?: throw HttpStatusException(404, "未找到该对话框")
+                val rawName = req.query["name"] ?: "unnamed.bin"
+                val expectedSha = req.query["sha256"] ?: req.headers["x-file-sha256"] ?: ""
+                val mtime = (req.query["mtime"] ?: req.headers["x-file-mtime"] ?: "0").toLongOrNull() ?: 0L
+                val targetHost = (req.query["targetHost"] ?: "").trim()
+                val targetPort = (req.query["targetPort"] ?: "").toIntOrNull() ?: PeerConfig.DEFAULT_HTTP_PORT
+                val targetToken = (req.query["targetToken"] ?: "").trim()
+                val targetDeviceId = req.query["targetDeviceId"] ?: ""
+                val targetName = req.query["targetName"] ?: targetHost
+
+                val dir = chatStore.dialogDir(meta).apply { mkdirs() }
+                val safeBase = File(rawName).name.ifBlank { "unnamed.bin" }
+                val saved = streamUpload(req, dir, safeBase, false, expectedSha, mtime)
+                val savedFile = File(saved.getString("fullPath"))
+                val (_, message) = chatStore.appendMessage(meta.id, JSONObject().apply {
+                    put("kind", "file")
+                    put("direction", "sent")
+                    put("senderDeviceId", config.deviceId)
+                    put("senderName", config.deviceName)
+                    put("peerDeviceId", targetDeviceId)
+                    put("peerName", targetName)
+                    put("synced", false)
+                    put("fileName", saved.getString("name"))
+                    put("size", saved.getLong("size"))
+                    put("mime", guessMime(saved.getString("name")))
+                    put("sha256", saved.getString("sha256"))
+                    put("verified", saved.getBoolean("verified") || saved.getString("sha256").isNotEmpty())
+                })
+                var synced = false
+                var syncError = ""
+                var authExpired = false
+                if (targetHost.isNotEmpty() && targetToken.isNotEmpty()) {
+                    try {
+                        pushChatFileToPeer(
+                            savedFile,
+                            saved.getString("sha256"),
+                            meta.id,
+                            meta.name,
+                            message.getString("id"),
+                            targetHost,
+                            targetPort,
+                            targetToken
+                        )
+                        synced = true
+                        message.put("synced", true)
+                        chatStore.updateMessageSync(meta.id, message.getString("id"), true, targetDeviceId, targetName)
+                    } catch (e: HttpStatusException) {
+                        syncError = e.message ?: "同步失败"
+                        if (e.status == 401) authExpired = true
+                    } catch (e: Exception) {
+                        syncError = e.message ?: "同步失败"
+                    }
+                }
+                emitEvent("chat_updated", JSONObject().put("reason", "file_sent").put("chatId", meta.id).put("messageId", message.getString("id")))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("message", message).put("synced", synced).put("syncError", syncError).put("authExpired", authExpired))
+            }
+            req.path == "/api/v1/local/chats/sync-message" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val chatId = body.optString("chatId", "")
+                val msgId = body.optString("messageId", "")
+                val tp = body.optJSONObject("targetPeer") ?: throw HttpStatusException(400, "请先选择已配对目标设备")
+                val tHost = tp.optString("host", "").trim()
+                val tPort = tp.optInt("port", PeerConfig.DEFAULT_HTTP_PORT)
+                val tToken = tp.optString("token", "").trim()
+                if (tHost.isEmpty() || tToken.isEmpty()) throw HttpStatusException(400, "请先选择已配对目标设备")
+                val meta = chatStore.findDialog(chatId) ?: throw HttpStatusException(404, "未找到该对话框")
+                val msgsArr = chatStore.getMessagesJson(chatId).getJSONArray("messages")
+                var msg: JSONObject? = null
+                for (i in 0 until msgsArr.length()) {
+                    val m = msgsArr.getJSONObject(i)
+                    if (m.optString("id") == msgId) { msg = m; break }
+                }
+                if (msg == null) throw HttpStatusException(404, "未找到该条消息")
+                if (msg.optString("kind") == "text") {
+                    postJsonToPeer(tHost, tPort, "/api/v1/chat/incoming/text", tToken, JSONObject().apply {
+                        put("chatId", meta.id)
+                        put("chatName", meta.name)
+                        put("messageId", msgId)
+                        put("text", msg.optString("text", ""))
+                        put("senderDeviceId", config.deviceId)
+                        put("senderName", config.deviceName)
+                        put("timestamp", msg.optLong("timestamp", System.currentTimeMillis()))
+                    })
+                } else {
+                    val f = chatStore.resolveDialogFile(meta, msg.optString("fileName", ""))
+                    if (!f.exists()) throw HttpStatusException(404, "本地文件已被移动或删除")
+                    val sha = msg.optString("sha256", "").ifBlank { computeFileSha256(f) }
+                    pushChatFileToPeer(f, sha, meta.id, meta.name, msgId, tHost, tPort, tToken)
+                }
+                chatStore.updateMessageSync(meta.id, msgId, true, tp.optString("deviceId", ""), tp.optString("deviceName", tHost))
+                emitEvent("chat_updated", JSONObject().put("reason", "message_synced").put("chatId", meta.id).put("messageId", msgId))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("synced", true))
+            }
+            req.path == "/api/v1/local/chats/delete-message" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                chatStore.deleteMessage(body.optString("chatId", ""), body.optString("messageId", ""))
+                emitEvent("chat_updated", JSONObject().put("reason", "message_deleted").put("chatId", body.optString("chatId", "")))
+                sendJson(req, out, 200, JSONObject().put("ok", true))
+            }
+            req.path == "/api/v1/local/chats/open-folder" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val meta = chatStore.findDialog(body.optString("chatId", "")) ?: throw HttpStatusException(404, "未找到该对话框")
+                val dir = chatStore.dialogDir(meta).apply { mkdirs() }
+                val fileName = body.optString("fileName", "")
+                val openFileDirectly = body.optBoolean("openFile", false)
+                val target = if (fileName.isNotBlank()) {
+                    val f = chatStore.resolveDialogFile(meta, fileName)
+                    if (f.exists()) f else dir
+                } else {
+                    dir
+                }
+                val opened = onOpenLocalFile(target, openFileDirectly)
+                sendJson(req, out, 200, JSONObject().put("ok", opened).put("path", target.absolutePath))
+            }
+            req.path == "/api/v1/local/chats/file" && (req.method == "GET" || req.method == "HEAD") -> {
+                val meta = chatStore.findDialog(req.query["chatId"] ?: "") ?: throw HttpStatusException(404, "未找到该对话框")
+                val f = chatStore.resolveDialogFile(meta, req.query["fileName"] ?: "")
+                streamDownload(req, out, f, req.query["download"] == "1", req.method == "HEAD")
+            }
+            req.path == "/api/v1/local/chats/thumb" && req.method == "GET" -> {
+                val meta = chatStore.findDialog(req.query["chatId"] ?: "") ?: throw HttpStatusException(404, "未找到该对话框")
+                val f = chatStore.resolveDialogFile(meta, req.query["fileName"] ?: "")
+                serveThumbnailFile(req, out, f)
+            }
+            req.path == "/api/v1/local/chats/preview-doc" && req.method == "GET" -> {
+                val meta = chatStore.findDialog(req.query["chatId"] ?: "") ?: throw HttpStatusException(404, "未找到该对话框")
+                val f = chatStore.resolveDialogFile(meta, req.query["fileName"] ?: "")
+                sendJson(req, out, 200, MediaAndDocHelper.buildDocumentPreview(f))
+            }
+            req.path == "/api/v1/local/clipboard/inspect" && req.method == "GET" -> {
+                sendJson(req, out, 200, chatStore.inspectClipboardJson())
+            }
+            req.path == "/api/v1/local/chats/send-clipboard" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val meta = chatStore.findDialog(body.optString("chatId", "")) ?: throw HttpStatusException(404, "未找到该对话框")
+                val tp = body.optJSONObject("targetPeer")
+                val tHost = tp?.optString("host", "")?.trim() ?: ""
+                val tPort = tp?.optInt("port", PeerConfig.DEFAULT_HTTP_PORT) ?: PeerConfig.DEFAULT_HTTP_PORT
+                val tToken = tp?.optString("token", "")?.trim() ?: ""
+                val tDevId = tp?.optString("deviceId", "") ?: ""
+                val tName = tp?.optString("deviceName", tHost) ?: ""
+
+                val clip = chatStore.extractClipboardToDialogDir(chatStore.dialogDir(meta))
+                if (clip.kind == "error") throw HttpStatusException(400, clip.error)
+                if (clip.kind == "empty") throw HttpStatusException(400, "系统剪贴板为空，请先复制文字、图片、视频、音频或任意文件")
+
+                val createdArr = JSONArray()
+                val syncErrors = JSONArray()
+                var syncedCount = 0
+                var authExpired = false
+
+                if (clip.kind == "text") {
+                    val (_, msg) = chatStore.appendMessage(meta.id, JSONObject().apply {
+                        put("kind", "text")
+                        put("direction", "sent")
+                        put("senderDeviceId", config.deviceId)
+                        put("senderName", config.deviceName)
+                        put("peerDeviceId", tDevId)
+                        put("peerName", tName)
+                        put("synced", false)
+                        put("text", clip.text)
+                    })
+                    if (tHost.isNotEmpty() && tToken.isNotEmpty()) {
+                        try {
+                            postJsonToPeer(tHost, tPort, "/api/v1/chat/incoming/text", tToken, JSONObject().apply {
+                                put("chatId", meta.id)
+                                put("chatName", meta.name)
+                                put("messageId", msg.getString("id"))
+                                put("text", clip.text)
+                                put("senderDeviceId", config.deviceId)
+                                put("senderName", config.deviceName)
+                                put("timestamp", msg.getLong("timestamp"))
+                            })
+                            msg.put("synced", true)
+                            syncedCount++
+                            chatStore.updateMessageSync(meta.id, msg.getString("id"), true, tDevId, tName)
+                        } catch (e: HttpStatusException) {
+                            syncErrors.put(e.message ?: "同步失败")
+                            if (e.status == 401) authExpired = true
+                        } catch (e: Exception) {
+                            syncErrors.put(e.message ?: "同步失败")
+                        }
+                    }
+                    createdArr.put(msg)
+                } else {
+                    for ((file, sha, mime) in clip.savedFiles) {
+                        val (_, msg) = chatStore.appendMessage(meta.id, JSONObject().apply {
+                            put("kind", "file")
+                            put("direction", "sent")
+                            put("senderDeviceId", config.deviceId)
+                            put("senderName", config.deviceName)
+                            put("peerDeviceId", tDevId)
+                            put("peerName", tName)
+                            put("synced", false)
+                            put("fileName", file.name)
+                            put("size", file.length())
+                            put("mime", if (mime != "application/octet-stream") mime else guessMime(file.name))
+                            put("sha256", sha)
+                            put("verified", true)
+                        })
+                        if (tHost.isNotEmpty() && tToken.isNotEmpty()) {
+                            try {
+                                pushChatFileToPeer(file, sha, meta.id, meta.name, msg.getString("id"), tHost, tPort, tToken)
+                                msg.put("synced", true)
+                                syncedCount++
+                                chatStore.updateMessageSync(meta.id, msg.getString("id"), true, tDevId, tName)
+                            } catch (e: HttpStatusException) {
+                                syncErrors.put("${file.name}: ${e.message ?: "同步失败"}")
+                                if (e.status == 401) authExpired = true
+                            } catch (e: Exception) {
+                                syncErrors.put("${file.name}: ${e.message ?: "同步失败"}")
+                            }
+                        }
+                        createdArr.put(msg)
+                    }
+                }
+                emitEvent("chat_updated", JSONObject().put("reason", "clipboard_sent").put("chatId", meta.id).put("count", createdArr.length()))
+                sendJson(req, out, 200, JSONObject().apply {
+                    put("ok", true)
+                    put("kind", clip.kind)
+                    put("count", createdArr.length())
+                    put("messages", createdArr)
+                    put("syncedCount", syncedCount)
+                    put("syncErrors", syncErrors)
+                    put("authExpired", authExpired)
+                })
+            }
             else -> throw HttpStatusException(404, "未知本机接口")
+        }
+    }
+
+    private fun postJsonToPeer(host: String, port: Int, path: String, token: String, payload: JSONObject) {
+        val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+        val conn = (URL("http://$host:$port$path").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Connection", "close")
+            setFixedLengthStreamingMode(bytes.size)
+        }
+        try {
+            conn.outputStream.use { it.write(bytes); it.flush() }
+            val code = conn.responseCode
+            if (code == 401) throw HttpStatusException(401, "与目标设备的配对凭证已失效，请重新配对")
+            if (code !in 200..299) throw IOException("对方拒收 ($code)")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun pushChatFileToPeer(
+        file: File,
+        sha256: String,
+        chatId: String,
+        chatName: String,
+        messageId: String,
+        targetHost: String,
+        targetPort: Int,
+        targetToken: String
+    ) {
+        val qChatId = URLEncoder.encode(chatId, "UTF-8").replace("+", "%20")
+        val qChatName = URLEncoder.encode(chatName, "UTF-8").replace("+", "%20")
+        val qName = URLEncoder.encode(file.name, "UTF-8").replace("+", "%20")
+        val qMsgId = URLEncoder.encode(messageId, "UTF-8").replace("+", "%20")
+        val qSenderId = URLEncoder.encode(config.deviceId, "UTF-8").replace("+", "%20")
+        val qSenderName = URLEncoder.encode(config.deviceName, "UTF-8").replace("+", "%20")
+        val url = URL("http://$targetHost:$targetPort/api/v1/chat/incoming/file?chatId=$qChatId&chatName=$qChatName&name=$qName&mtime=${file.lastModified()}&sha256=$sha256&messageId=$qMsgId&senderDeviceId=$qSenderId&senderName=$qSenderName")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 10_000
+            readTimeout = 0
+            setFixedLengthStreamingMode(file.length())
+            setRequestProperty("Authorization", "Bearer $targetToken")
+            setRequestProperty("Content-Type", "application/octet-stream")
+            setRequestProperty("Connection", "close")
+        }
+        try {
+            FileInputStream(file).use { fis ->
+                conn.outputStream.use { os ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = fis.read(buf)
+                        if (n <= 0) break
+                        os.write(buf, 0, n)
+                    }
+                    os.flush()
+                }
+            }
+            val code = conn.responseCode
+            if (code == 401) throw HttpStatusException(401, "与目标设备的配对凭证已失效，请重新配对")
+            if (code !in 200..299) throw IOException("对方拒收 ($code)")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun handlePeerChatIncoming(req: HttpRequest, out: OutputStream, caller: CallerAuth) {
+        when {
+            req.path == "/api/v1/chat/incoming/text" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val text = body.optString("text", "").trim()
+                if (text.isEmpty()) throw HttpStatusException(400, "空消息")
+                val meta = chatStore.getOrCreateDialogForIncoming(body.optString("chatId", ""), body.optString("chatName", "文件传输助手"))
+                val senderId = body.optString("senderDeviceId", "").ifBlank { caller.client?.deviceId ?: "" }
+                val senderName = body.optString("senderName", "").ifBlank { caller.client?.deviceName ?: "已配对设备" }
+                val (_, msg) = chatStore.appendMessage(meta.id, JSONObject().apply {
+                    put("id", body.optString("messageId", ""))
+                    put("kind", "text")
+                    put("direction", "received")
+                    put("senderDeviceId", senderId)
+                    put("senderName", senderName)
+                    put("peerDeviceId", senderId)
+                    put("peerName", senderName)
+                    put("synced", true)
+                    put("timestamp", body.optLong("timestamp", System.currentTimeMillis()))
+                    put("text", text)
+                })
+                emitEvent("chat_updated", JSONObject().apply {
+                    put("reason", "incoming_text")
+                    put("chatId", meta.id)
+                    put("chatName", meta.name)
+                    put("senderName", senderName)
+                    put("preview", text.take(48))
+                })
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("chatId", meta.id).put("message", msg))
+            }
+            req.path == "/api/v1/chat/incoming/file" && (req.method == "POST" || req.method == "PUT") -> {
+                val chatId = req.query["chatId"] ?: ""
+                val chatName = req.query["chatName"] ?: "文件传输助手"
+                val rawName = req.query["name"] ?: "unnamed.bin"
+                val expectedSha = req.query["sha256"] ?: req.headers["x-file-sha256"] ?: ""
+                val mtime = (req.query["mtime"] ?: req.headers["x-file-mtime"] ?: "0").toLongOrNull() ?: 0L
+                val msgId = req.query["messageId"] ?: ""
+                val senderId = req.query["senderDeviceId"]?.takeIf { it.isNotBlank() } ?: caller.client?.deviceId ?: ""
+                val senderName = req.query["senderName"]?.takeIf { it.isNotBlank() } ?: caller.client?.deviceName ?: "已配对设备"
+
+                val meta = chatStore.getOrCreateDialogForIncoming(chatId, chatName)
+                val dir = chatStore.dialogDir(meta).apply { mkdirs() }
+                val saved = streamUpload(req, dir, File(rawName).name.ifBlank { "unnamed.bin" }, false, expectedSha, mtime)
+                val (_, msg) = chatStore.appendMessage(meta.id, JSONObject().apply {
+                    put("id", msgId)
+                    put("kind", "file")
+                    put("direction", "received")
+                    put("senderDeviceId", senderId)
+                    put("senderName", senderName)
+                    put("peerDeviceId", senderId)
+                    put("peerName", senderName)
+                    put("synced", true)
+                    put("fileName", saved.getString("name"))
+                    put("size", saved.getLong("size"))
+                    put("mime", guessMime(saved.getString("name")))
+                    put("sha256", saved.getString("sha256"))
+                    put("verified", saved.getBoolean("verified"))
+                })
+                emitEvent("chat_updated", JSONObject().apply {
+                    put("reason", "incoming_file")
+                    put("chatId", meta.id)
+                    put("chatName", meta.name)
+                    put("senderName", senderName)
+                    put("preview", "[文件] ${saved.getString("name")}")
+                })
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("chatId", meta.id).put("message", msg))
+            }
+            else -> throw HttpStatusException(404, "未知聊天接口")
         }
     }
 

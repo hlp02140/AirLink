@@ -18,13 +18,29 @@ const appState = {
   local: null,
   remoteHostInfo: null,
   remoteAuth: null,
-  activeTab: 'transfer', // transfer | files | history | connect | settings
+  activeTab: 'transfer', // transfer | chat | files | history | connect | settings
   selectedPeerKey: null,
   selectedQrIp: '',
   hotspotSubTab: 'host', // host | client
   queueTab: 'sent', // sent | received
   historyFilter: 'received', // received | sent | all
   uploadQueue: [],
+  chat: {
+    baseDir: '',
+    dialogs: [],
+    activeChatId: '',
+    activeFolderPath: '',
+    messages: [],
+    loading: false,
+    sending: false,
+    search: '',
+    manageMode: false,
+    selectedDialogIds: new Set(),
+    syncTargetId: '__auto__', // '__auto__' | '__local__' | deviceId
+    mobileShowThread: false,
+    stagedClipboard: null,
+    draftByChat: {},
+  },
   fm: {
     roots: [],
     rootId: '',
@@ -350,6 +366,11 @@ function initHistoryNavigation() {
       history.back();
       return 'handled';
     }
+    if (appState.activeTab === 'chat' && appState.chat.mobileShowThread && window.innerWidth <= 860) {
+      appState.chat.mobileShowThread = false;
+      renderCurrentView();
+      return 'handled';
+    }
     if (appState.activeTab === 'files' && appState.fm.path) {
       appState.fm.path = appState.fm.parentPath || '';
       loadRemoteFileList();
@@ -525,6 +546,20 @@ function connectSse() {
   });
   eventSource.addEventListener('state_changed', () => {
     loadLocalState().catch(() => {});
+  });
+  eventSource.addEventListener('chat_updated', (e) => {
+    let info = {};
+    try {
+      info = JSON.parse(e.data || '{}');
+    } catch {
+      // ignore
+    }
+    if (info.reason === 'incoming_text' || info.reason === 'incoming_file') {
+      showToast(`「${info.chatName || '传输助手'}」收到 ${info.senderName || '对方'}：${info.preview || ''}`, 'success');
+    }
+    if (appState.activeTab === 'chat') {
+      loadChatDialogs(true, true).catch(() => {});
+    }
   });
   eventSource.onerror = () => {
     try { eventSource.close(); } catch {}
@@ -732,11 +767,20 @@ function bindStaticListeners() {
     const files = Array.from(e.target.files || []).map((file) => ({ file, relPath: file.name }));
     e.target.value = '';
     if (files.length === 0) return;
-    if (appState.pickerMode === 'fm-upload') {
+    if (appState.pickerMode === 'chat-file') {
+      sendChatFiles(appState.chat.activeChatId, files.map((f) => f.file));
+    } else if (appState.pickerMode === 'fm-upload') {
       uploadItemsToCurrentFolder(files);
     } else {
       enqueueTransferItems(files);
     }
+  });
+
+  document.getElementById('hiddenChatMediaInput')?.addEventListener('change', (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    sendChatFiles(appState.chat.activeChatId, files);
   });
 
   document.getElementById('hiddenFolderInput').addEventListener('change', (e) => {
@@ -768,6 +812,8 @@ function bindStaticListeners() {
     loadLocalState().catch(() => {});
     if (appState.activeTab === 'files') {
       loadRemoteFileList().catch(() => {});
+    } else if (appState.activeTab === 'chat') {
+      loadChatDialogs(true, true).catch(() => {});
     }
   };
   window.__airlinkOnResume = refreshOnResume;
@@ -791,7 +837,7 @@ function syncActiveTabButtons() {
 }
 
 function switchTab(tab, recordHistory = true) {
-  if (!appState.isLocalHost && (tab === 'connect' || tab === 'settings' || tab === 'history')) {
+  if (!appState.isLocalHost && (tab === 'connect' || tab === 'settings' || tab === 'history' || tab === 'chat')) {
     tab = tab === 'files' ? 'files' : 'transfer';
   }
   const changed = appState.activeTab !== tab;
@@ -800,6 +846,8 @@ function switchTab(tab, recordHistory = true) {
   if (changed && recordHistory) pushNavState();
   if (tab === 'files') {
     loadRemoteFileRoots();
+  } else if (tab === 'chat') {
+    loadChatDialogs(true);
   } else {
     renderCurrentView();
     if (appState.isLocalHost && (tab === 'transfer' || tab === 'history')) {
@@ -824,7 +872,7 @@ function renderChrome() {
     const btnMgr = document.getElementById('btnManageDevices');
     if (btnMgr) btnMgr.style.display = 'none';
     desktopNav.querySelectorAll('.nav-tab').forEach((t) => {
-      if (t.dataset.tab === 'connect' || t.dataset.tab === 'history') t.style.display = 'none';
+      if (t.dataset.tab === 'connect' || t.dataset.tab === 'history' || t.dataset.tab === 'chat') t.style.display = 'none';
     });
     document.getElementById('selfNameDisplay').textContent = '网页直连访问模式';
     document.getElementById('selfIpDisplay').textContent = location.host;
@@ -838,7 +886,7 @@ function renderChrome() {
     document.getElementById('selfNameDisplay').textContent = self.deviceName;
     document.getElementById('selfIpDisplay').textContent = `${network.preferredIp}:${self.port}`;
     const brandSub = document.getElementById('brandSub');
-    if (brandSub) brandSub.textContent = `原样无损 · v${self.version || '1.4.0'}`;
+    if (brandSub) brandSub.textContent = `原样无损 · v${self.version || '1.5.0'}`;
     const badge = document.getElementById('selfPermBadge');
     badge.textContent = self.allowWrite ? '允许修改' : '仅只读';
     badge.className = `pill ${self.allowWrite ? 'pill-success' : 'pill-warning'}`;
@@ -1399,6 +1447,9 @@ function renderCurrentView() {
   switch (appState.activeTab) {
     case 'transfer':
       renderTransferView(root);
+      break;
+    case 'chat':
+      renderChatView(root);
       break;
     case 'files':
       renderFilesView(root);
@@ -2850,6 +2901,946 @@ function renderHistoryView(root) {
   });
 }
 
+// ---------------- View 3B: Chat Assistant (WeChat-style File Transfer Helper) ----------------
+
+function formatChatShortTime(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const now = new Date();
+  const pad = (x) => String(x).padStart(2, '0');
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return sameDay
+    ? `${pad(d.getHours())}:${pad(d.getMinutes())}`
+    : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function linkifyChatText(raw) {
+  const escaped = escapeHtml(raw || '');
+  return escaped.replace(/(https?:\/\/[^\s<>"']+)/gi, (m) => `<a href="${m}" target="_blank" rel="noopener" data-chat-ext-url="${m}">${m}</a>`);
+}
+
+function getChatExtLabel(name = '') {
+  const ext = getExt(name).replace(/^\./, '').toUpperCase();
+  return ext ? ext.slice(0, 5) : 'FILE';
+}
+
+function getChatSyncPeer() {
+  const paired = getPairedPushTargets();
+  const sel = appState.chat.syncTargetId;
+  if (sel === '__local__') return null;
+  if (sel && sel !== '__auto__') {
+    return paired.find((p) => p.deviceId === sel) || null;
+  }
+  const active = getActiveTarget();
+  if (active && !active.isSelf && active.paired && active.online) return active;
+  return paired.find((p) => p.online) || null;
+}
+
+function buildChatPeerPayload(peer) {
+  if (!peer || !peer.host || !peer.token) return null;
+  return {
+    deviceId: peer.deviceId,
+    deviceName: peer.deviceName,
+    host: peer.host,
+    port: peer.port,
+    token: peer.token,
+  };
+}
+
+async function loadChatDialogs(keepActive = true, silent = false) {
+  if (!appState.isLocalHost) return;
+  if (!silent) {
+    appState.chat.loading = true;
+    renderCurrentView();
+  }
+  try {
+    const res = await apiJson('/api/v1/local/chats');
+    appState.chat.baseDir = res.baseDir || '';
+    appState.chat.dialogs = res.dialogs || [];
+    const ids = new Set(appState.chat.dialogs.map((d) => d.id));
+    for (const selId of [...appState.chat.selectedDialogIds]) {
+      if (!ids.has(selId)) appState.chat.selectedDialogIds.delete(selId);
+    }
+    if (!keepActive || !ids.has(appState.chat.activeChatId)) {
+      appState.chat.activeChatId = appState.chat.dialogs[0]?.id || '';
+      appState.chat.messages = [];
+      appState.chat.activeFolderPath = appState.chat.dialogs[0]?.folderPath || '';
+    }
+    if (appState.chat.activeChatId) {
+      await loadChatMessages(appState.chat.activeChatId, !silent);
+    } else {
+      appState.chat.loading = false;
+      renderCurrentView();
+    }
+  } catch (err) {
+    appState.chat.loading = false;
+    if (!silent) showToast(err.message, 'error');
+    renderCurrentView();
+  }
+}
+
+async function loadChatMessages(chatId, scrollToBottom = false) {
+  if (!chatId) {
+    appState.chat.messages = [];
+    appState.chat.loading = false;
+    renderCurrentView();
+    return;
+  }
+  const activeEl = document.activeElement;
+  const hadComposerFocus = activeEl?.id === 'chatComposerInput';
+  const selStart = hadComposerFocus ? activeEl.selectionStart : 0;
+  const selEnd = hadComposerFocus ? activeEl.selectionEnd : 0;
+  try {
+    const res = await apiJson(`/api/v1/local/chats/messages?chatId=${encodeURIComponent(chatId)}`);
+    if (appState.chat.activeChatId !== chatId) return;
+    appState.chat.messages = res.messages || [];
+    appState.chat.activeFolderPath = res.folderPath || res.dialog?.folderPath || '';
+    appState.chat.loading = false;
+    renderCurrentView();
+    if (hadComposerFocus) {
+      const nextTa = document.getElementById('chatComposerInput');
+      if (nextTa) {
+        nextTa.focus();
+        nextTa.setSelectionRange(selStart, selEnd);
+      }
+    }
+    if (scrollToBottom) scrollChatToBottom();
+  } catch (err) {
+    appState.chat.loading = false;
+    showToast(err.message, 'error');
+    renderCurrentView();
+  }
+}
+
+function scrollChatToBottom() {
+  requestAnimationFrame(() => {
+    const el = document.getElementById('chatMessagesScroll');
+    if (el) el.scrollTop = el.scrollHeight;
+  });
+}
+
+async function sendChatText(chatId, rawText) {
+  const text = String(rawText || '').trim();
+  if (!chatId || !text || appState.chat.sending) return;
+  const syncPeer = getChatSyncPeer();
+  appState.chat.sending = true;
+  try {
+    const res = await apiJson('/api/v1/local/chats/send-text', {
+      method: 'POST',
+      body: JSON.stringify({
+        chatId,
+        text,
+        targetPeer: buildChatPeerPayload(syncPeer),
+      }),
+    });
+    appState.chat.draftByChat[chatId] = '';
+    if (res.authExpired && syncPeer) {
+      await invalidateDeadPeerToken(syncPeer);
+      showToast(`已保存至本机对话，但与「${syncPeer.deviceName}」配对凭证已失效，请重新配对`, 'error');
+    } else if (syncPeer && !res.synced && res.syncError) {
+      showToast(`已保存至本机，同步到「${syncPeer.deviceName}」失败：${res.syncError}`, 'info');
+    }
+    await loadChatDialogs(true, true);
+    scrollChatToBottom();
+    const ta = document.getElementById('chatComposerInput');
+    if (ta) ta.focus();
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    appState.chat.sending = false;
+  }
+}
+
+async function sendChatFiles(chatId, files) {
+  const list = Array.from(files || []).filter(Boolean);
+  if (!chatId || list.length === 0) return;
+  const syncPeer = getChatSyncPeer();
+  appState.chat.sending = true;
+  showToast(`正在无损发送 ${list.length} 个文件至当前对话...`, 'info');
+  let okCount = 0;
+  let syncedCount = 0;
+  let lastErr = '';
+
+  try {
+    for (const file of list) {
+      try {
+        let sha = '';
+        if (file.size <= PREHASH_LIMIT_BYTES) {
+          sha = await sha256File(file);
+        }
+        const qs = new URLSearchParams({
+          chatId,
+          name: file.name || `粘贴文件_${Date.now()}.bin`,
+          mtime: String(file.lastModified || Date.now()),
+        });
+        if (sha) qs.set('sha256', sha);
+        if (syncPeer?.host && syncPeer?.token) {
+          qs.set('targetHost', syncPeer.host);
+          qs.set('targetPort', String(syncPeer.port || 52384));
+          qs.set('targetToken', syncPeer.token);
+          qs.set('targetDeviceId', syncPeer.deviceId || '');
+          qs.set('targetName', syncPeer.deviceName || syncPeer.host);
+        }
+        const resp = await fetch(`/api/v1/local/chats/send-file?${qs.toString()}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: file,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.error || `发送失败 (${resp.status})`);
+        okCount++;
+        if (data.synced) syncedCount++;
+        if (data.authExpired && syncPeer) {
+          await invalidateDeadPeerToken(syncPeer);
+          lastErr = `与「${syncPeer.deviceName}」配对凭证已失效，请重新配对`;
+        } else if (syncPeer && !data.synced && data.syncError) {
+          lastErr = data.syncError;
+        }
+      } catch (err) {
+        lastErr = `${file.name}: ${err.message}`;
+      }
+    }
+    await loadChatDialogs(true, true);
+    scrollChatToBottom();
+    if (okCount > 0) {
+      if (syncPeer && syncedCount === okCount) {
+        showToast(`已无损发送 ${okCount} 个文件并同步至「${syncPeer.deviceName}」`, 'success');
+      } else if (lastErr) {
+        showToast(`已保存 ${okCount} 个文件到对话文件夹（同步提示：${lastErr}）`, 'info');
+      } else {
+        showToast(`已无损保存 ${okCount} 个文件到对话文件夹`, 'success');
+      }
+    } else if (lastErr) {
+      showToast(lastErr, 'error');
+    }
+  } finally {
+    appState.chat.sending = false;
+  }
+}
+
+async function inspectClipboardForChat() {
+  const chatId = appState.chat.activeChatId;
+  if (!chatId) {
+    showToast('请先新建或选择一个对话框', 'info');
+    return;
+  }
+  try {
+    const info = await apiJson('/api/v1/local/clipboard/inspect');
+    if (info.kind === 'text' && info.text) {
+      const existing = appState.chat.draftByChat[chatId] || '';
+      appState.chat.draftByChat[chatId] = existing ? `${existing}\n${info.text}` : info.text;
+      appState.chat.stagedClipboard = null;
+      renderCurrentView();
+      const ta = document.getElementById('chatComposerInput');
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
+      showToast('已读取剪贴板文字，可编辑或按 Enter 发送', 'success');
+      return;
+    }
+    if (info.kind === 'files' || info.kind === 'image' || info.kind === 'audio') {
+      appState.chat.stagedClipboard = info;
+      renderCurrentView();
+      const label = info.kind === 'image'
+        ? '已读取剪贴板图片，点击下方“立即发送到对话”即可无损发送'
+        : info.kind === 'audio'
+          ? '已读取剪贴板音频，点击下方“立即发送到对话”即可无损发送'
+          : `已读取剪贴板中的 ${(info.items || []).length} 个文件，点击“立即发送到对话”即可无损发送`;
+      showToast(label, 'success');
+      return;
+    }
+    // Fallback to browser clipboard API if native returned empty
+    if (navigator.clipboard?.readText) {
+      const txt = (await navigator.clipboard.readText().catch(() => '')) || '';
+      if (txt.trim()) {
+        appState.chat.draftByChat[chatId] = txt;
+        renderCurrentView();
+        showToast('已读取剪贴板文字，点击发送即可', 'success');
+        return;
+      }
+    }
+    showToast('当前系统剪贴板为空，请先复制文字、图片、视频、音频或任意文件', 'info');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function sendClipboardToChat(chatId) {
+  if (!chatId || appState.chat.sending) return;
+  const syncPeer = getChatSyncPeer();
+  appState.chat.sending = true;
+  showToast('正在从系统剪贴板无损读取并发送...', 'info');
+  try {
+    const res = await apiJson('/api/v1/local/chats/send-clipboard', {
+      method: 'POST',
+      body: JSON.stringify({
+        chatId,
+        targetPeer: buildChatPeerPayload(syncPeer),
+      }),
+    });
+    appState.chat.stagedClipboard = null;
+    if (res.authExpired && syncPeer) {
+      await invalidateDeadPeerToken(syncPeer);
+    }
+    await loadChatDialogs(true, true);
+    scrollChatToBottom();
+    if (syncPeer && res.syncedCount > 0) {
+      showToast(`已发送 ${res.count} 项剪贴板内容并同步至「${syncPeer.deviceName}」`, 'success');
+    } else if (res.syncErrors && res.syncErrors.length > 0) {
+      showToast(`已保存 ${res.count} 项至对话文件夹（同步失败：${res.syncErrors[0]}）`, 'info');
+    } else {
+      showToast(`已保存 ${res.count} 项剪贴板内容至对话文件夹`, 'success');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    appState.chat.sending = false;
+    renderCurrentView();
+  }
+}
+
+async function openChatFolder(chatId, fileName = '', openFile = false) {
+  if (!chatId) return;
+  try {
+    const res = await apiJson('/api/v1/local/chats/open-folder', {
+      method: 'POST',
+      body: JSON.stringify({ chatId, fileName, openFile }),
+    });
+    if (res.ok) {
+      const isWin = appState.local?.self?.platform === 'windows';
+      showToast(
+        openFile
+          ? '已调用系统应用打开文件'
+          : isWin
+            ? (fileName ? '已在资源管理器中定位该文件' : '已在资源管理器中打开对话文件夹')
+            : `已打开系统文件管理：${res.path || ''}`,
+        'success'
+      );
+    } else {
+      showToast(`未能调起系统文件管理器，路径：${res.path || ''}`, 'info');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function previewChatFileMessage(chatId, msg) {
+  const fileUrl = `/api/v1/local/chats/file?chatId=${encodeURIComponent(chatId)}&fileName=${encodeURIComponent(msg.fileName)}`;
+  const docPreviewUrl = `/api/v1/local/chats/preview-doc?chatId=${encodeURIComponent(chatId)}&fileName=${encodeURIComponent(msg.fileName)}`;
+  const mime = guessClientMime(msg.fileName, msg.mime);
+
+  const mediaGallery = (appState.chat.messages || [])
+    .filter((m) => m.kind === 'file' && (isImageFile(m.fileName, m.mime) || isVideoFile(m.fileName, m.mime)))
+    .map((m) => ({
+      name: m.fileName,
+      mime: guessClientMime(m.fileName, m.mime),
+      fileUrl: `/api/v1/local/chats/file?chatId=${encodeURIComponent(chatId)}&fileName=${encodeURIComponent(m.fileName)}`,
+      dlUrl: '',
+      onLocate: () => openChatFolder(chatId, m.fileName, false),
+    }));
+  const startIdx = Math.max(0, mediaGallery.findIndex((x) => x.fileUrl === fileUrl));
+
+  openUnifiedPreviewModal({
+    name: msg.fileName,
+    mime,
+    size: msg.size,
+    subtitle: `${formatBytes(msg.size)} · ${msg.senderName || '本机'} · ${formatTime(msg.timestamp)}`,
+    fileUrl,
+    dlUrl: '',
+    docPreviewUrl,
+    mediaGallery: mediaGallery.length > 0 ? mediaGallery : null,
+    mediaStartIdx: startIdx,
+    isLocalAndroid: appState.local?.self?.platform === 'android',
+    savedPath: msg.savedPath || '',
+    onLocate: () => openChatFolder(chatId, msg.fileName, false),
+  });
+}
+
+function openCreateChatModal() {
+  openInputModal({
+    title: '新建对话空间',
+    subtitle: '每个对话框都会在「传输助手」目录下创建专属独立文件夹，用于存放全部聊天记录与文件',
+    placeholder: '例如：工作资料、临时相册、剪贴板中转',
+    confirmText: '创建对话',
+    onConfirm: async (name) => {
+      const clean = name.trim();
+      if (!clean) throw new Error('请输入对话框名称');
+      const res = await apiJson('/api/v1/local/chats/create', {
+        method: 'POST',
+        body: JSON.stringify({ name: clean }),
+      });
+      appState.chat.activeChatId = res.dialog.id;
+      appState.chat.mobileShowThread = true;
+      await loadChatDialogs(true);
+      showToast(`已新建对话框「${res.dialog.name}」`, 'success');
+    },
+  });
+}
+
+function openRenameChatModal(dialog) {
+  if (!dialog) return;
+  openInputModal({
+    title: '重命名对话框',
+    subtitle: '将同步重命名其对应的独立本地文件夹',
+    initialValue: dialog.name,
+    placeholder: '请输入新的对话框名称',
+    confirmText: '保存名称',
+    onConfirm: async (name) => {
+      const clean = name.trim();
+      if (!clean) throw new Error('名称不能为空');
+      await apiJson('/api/v1/local/chats/rename', {
+        method: 'POST',
+        body: JSON.stringify({ chatId: dialog.id, name: clean }),
+      });
+      await loadChatDialogs(true);
+      showToast(`已重命名为「${clean}」`, 'success');
+    },
+  });
+}
+
+function confirmDeleteChats(chatIds) {
+  const ids = (chatIds || []).filter(Boolean);
+  if (ids.length === 0) return;
+  const names = ids
+    .map((id) => appState.chat.dialogs.find((d) => d.id === id)?.name)
+    .filter(Boolean);
+  const title = ids.length === 1 ? `彻底删除对话框「${names[0] || ''}」？` : `批量彻底删除 ${ids.length} 个对话框？`;
+  openConfirmModal({
+    title,
+    message: `此操作将永久删除所选对话框的独立文件夹及其中保存的全部图片、视频、音频、压缩包、安装包与聊天记录，不可恢复！`,
+    confirmText: `彻底删除 (${ids.length})`,
+    danger: true,
+    onConfirm: async () => {
+      await apiJson('/api/v1/local/chats/delete', {
+        method: 'POST',
+        body: JSON.stringify({ chatIds: ids }),
+      });
+      for (const id of ids) {
+        appState.chat.selectedDialogIds.delete(id);
+        delete appState.chat.draftByChat[id];
+      }
+      if (ids.includes(appState.chat.activeChatId)) {
+        appState.chat.activeChatId = '';
+        appState.chat.mobileShowThread = false;
+      }
+      appState.chat.manageMode = false;
+      await loadChatDialogs(true);
+      showToast(`已彻底删除 ${ids.length} 个对话框及其全部文件`, 'success');
+    },
+  });
+}
+
+function renderChatBubbleHtml(chatId, msg, syncPeer) {
+  const isSent = msg.direction !== 'received';
+  const isAndroid = appState.local?.self?.platform === 'android';
+  const syncBadge = isSent
+    ? msg.synced
+      ? `<span style="color:var(--success)">✓ 已同步${msg.peerName ? ` · ${escapeHtml(msg.peerName)}` : ''}</span>`
+      : `<span>仅存本机</span>`
+    : `<span>来自 ${escapeHtml(msg.senderName || '对方设备')}</span>`;
+
+  let bodyHtml = '';
+  let actionsHtml = '';
+
+  if (msg.kind === 'file') {
+    const fileUrl = `/api/v1/local/chats/file?chatId=${encodeURIComponent(chatId)}&fileName=${encodeURIComponent(msg.fileName)}`;
+    const thumbUrl = `/api/v1/local/chats/thumb?chatId=${encodeURIComponent(chatId)}&fileName=${encodeURIComponent(msg.fileName)}`;
+    const mime = guessClientMime(msg.fileName, msg.mime);
+
+    if (isImageFile(msg.fileName, mime)) {
+      bodyHtml = `
+        <div class="chat-media-box" data-chat-preview-msg="${escapeHtml(msg.id)}" title="点击全屏查看">
+          <img src="${escapeHtml(isAndroid ? thumbUrl : fileUrl)}" loading="lazy" alt="${escapeHtml(msg.fileName)}" />
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary);display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span style="font-weight:550;color:var(--text)">${escapeHtml(msg.fileName)}</span>
+          <span>${formatBytes(msg.size)}</span>
+          ${msg.verified ? `<span class="pill pill-success" style="padding:1px 6px;font-size:10.5px">无损校验</span>` : ''}
+        </div>`;
+    } else if (isVideoFile(msg.fileName, mime)) {
+      bodyHtml = `
+        <div class="chat-media-box" data-chat-preview-msg="${escapeHtml(msg.id)}" title="点击全屏播放">
+          ${isAndroid
+            ? `<img src="${escapeHtml(thumbUrl)}" loading="lazy" alt="${escapeHtml(msg.fileName)}" />`
+            : `<video src="${escapeHtml(fileUrl)}#t=0.5" preload="metadata" muted playsinline></video>`}
+          <span class="thumb-play-badge" style="width:32px;height:32px;right:50%;bottom:50%;transform:translate(50%,50%)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          </span>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary);display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span style="font-weight:550;color:var(--text)">${escapeHtml(msg.fileName)}</span>
+          <span>${formatBytes(msg.size)}</span>
+        </div>`;
+    } else if (isAudioFile(msg.fileName, mime)) {
+      bodyHtml = `
+        <div style="min-width:220px;max-width:340px;display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <div class="chat-ext-badge" style="width:34px;height:34px">${escapeHtml(getChatExtLabel(msg.fileName))}</div>
+            <div style="min-width:0;flex:1">
+              <div style="font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(msg.fileName)}</div>
+              <div style="font-size:11.5px;color:var(--text-muted)">${formatBytes(msg.size)}</div>
+            </div>
+          </div>
+          <audio src="${escapeHtml(fileUrl)}" controls preload="metadata" style="width:100%;height:34px"></audio>
+        </div>`;
+    } else {
+      bodyHtml = `
+        <div class="chat-file-card" data-chat-preview-msg="${escapeHtml(msg.id)}" title="点击预览或查看详情">
+          <div class="chat-ext-badge">${escapeHtml(getChatExtLabel(msg.fileName))}</div>
+          <div style="min-width:0;flex:1">
+            <div style="font-weight:600;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(msg.fileName)}</div>
+            <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span>${formatBytes(msg.size)}</span>
+              ${msg.verified ? `<span class="pill pill-success" style="padding:1px 6px;font-size:10px">SHA-256 无损</span>` : ''}
+            </div>
+          </div>
+        </div>`;
+    }
+
+    actionsHtml = `
+      <button class="chat-mini-btn" data-chat-preview-msg="${escapeHtml(msg.id)}">预览查看</button>
+      <button class="chat-mini-btn" data-chat-locate-file="${escapeHtml(msg.fileName)}">打开所在位置</button>
+      ${isAndroid ? `<button class="chat-mini-btn" data-chat-sysopen-file="${escapeHtml(msg.fileName)}">系统应用打开</button>` : ''}
+      ${isSent && !msg.synced && syncPeer ? `<button class="chat-mini-btn" data-chat-sync-msg="${escapeHtml(msg.id)}">同步至 ${escapeHtml(syncPeer.deviceName)}</button>` : ''}
+      <button class="chat-mini-btn danger" data-chat-del-msg="${escapeHtml(msg.id)}">删除</button>`;
+  } else {
+    bodyHtml = `<div class="chat-text-content">${linkifyChatText(msg.text)}</div>`;
+    actionsHtml = `
+      <button class="chat-mini-btn" data-chat-copy-msg="${escapeHtml(msg.id)}">复制</button>
+      ${isSent && !msg.synced && syncPeer ? `<button class="chat-mini-btn" data-chat-sync-msg="${escapeHtml(msg.id)}">同步至 ${escapeHtml(syncPeer.deviceName)}</button>` : ''}
+      <button class="chat-mini-btn danger" data-chat-del-msg="${escapeHtml(msg.id)}">删除</button>`;
+  }
+
+  return `
+    <div class="chat-msg-row ${isSent ? 'sent' : 'received'}">
+      <div class="chat-msg-meta">
+        <span>${formatChatShortTime(msg.timestamp)}</span>
+        ${syncBadge}
+      </div>
+      <div class="chat-bubble">
+        ${bodyHtml}
+        <div class="chat-bubble-actions">${actionsHtml}</div>
+      </div>
+    </div>`;
+}
+
+function renderChatView(root) {
+  const ch = appState.chat;
+  const pairedPeers = getPairedPushTargets();
+  const syncPeer = getChatSyncPeer();
+  const filteredDialogs = ch.search
+    ? ch.dialogs.filter((d) => d.name.toLowerCase().includes(ch.search.toLowerCase()))
+    : ch.dialogs;
+  const activeDialog = ch.dialogs.find((d) => d.id === ch.activeChatId) || null;
+  const selCount = ch.selectedDialogIds.size;
+  const draft = activeDialog ? (ch.draftByChat[activeDialog.id] || '') : '';
+
+  const batchStripHtml = ch.manageMode
+    ? `
+      <div class="chat-batch-strip">
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+          <strong style="font-size:12px">已选 ${selCount}/${filteredDialogs.length}</strong>
+          <button class="btn btn-secondary btn-sm" style="padding:3px 7px;font-size:11.5px" id="chatSelAllBtn">全选</button>
+          <button class="btn btn-secondary btn-sm" style="padding:3px 7px;font-size:11.5px" id="chatInvSelBtn">反选</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px">
+          <button class="btn btn-danger btn-sm" style="padding:3px 8px;font-size:11.5px" id="chatBatchDelBtn" ${selCount === 0 ? 'disabled' : ''}>彻底删除(${selCount})</button>
+          <button class="btn btn-secondary btn-sm" style="padding:3px 7px;font-size:11.5px" id="chatExitManageBtn">完成</button>
+        </div>
+      </div>`
+    : '';
+
+  const dialogListHtml =
+    filteredDialogs.length === 0
+      ? `<div class="empty-state" style="padding:28px 12px">
+          <div style="font-size:13px;font-weight:600;color:var(--text-secondary)">${ch.search ? '无匹配对话框' : '暂无对话框'}</div>
+          <button class="btn btn-primary btn-sm" id="chatEmptyCreateBtn">+ 新建对话</button>
+        </div>`
+      : filteredDialogs
+          .map((d) => {
+            const isActive = d.id === ch.activeChatId;
+            const isChecked = ch.selectedDialogIds.has(d.id);
+            const initial = Array.from(d.name || '传')[0] || '传';
+            return `
+            <div class="chat-dialog-item ${isActive && !ch.manageMode ? 'active' : ''} ${isChecked ? 'selected' : ''}" data-chat-select-id="${escapeHtml(d.id)}">
+              ${ch.manageMode ? `<input type="checkbox" class="file-check" data-chat-chk-id="${escapeHtml(d.id)}" ${isChecked ? 'checked' : ''} />` : `<div class="chat-avatar">${escapeHtml(initial)}</div>`}
+              <div class="chat-dialog-meta">
+                <div class="chat-dialog-row1">
+                  <div class="chat-dialog-name" title="${escapeHtml(d.name)}">${escapeHtml(d.name)}</div>
+                  <div class="chat-dialog-time">${formatChatShortTime(d.updatedAt)}</div>
+                </div>
+                <div class="chat-dialog-preview">${escapeHtml(d.lastPreview || '暂无消息')}</div>
+              </div>
+            </div>`;
+          })
+          .join('');
+
+  let mainHtml = '';
+  if (!activeDialog) {
+    mainHtml = `
+      <div class="empty-state" style="margin:auto">
+        <div class="dropzone-icon">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        </div>
+        <div style="font-size:15px;font-weight:650;color:var(--text)">新建或选择一个传输助手对话框</div>
+        <div style="font-size:13px;max-width:360px">每个对话框均拥有独立文件夹，支持像聊天一样互发文字、图片、视频、音频、压缩包、安装包，并可直接读取剪贴板发送</div>
+        <button class="btn btn-primary" id="chatMainCreateBtn" style="margin-top:6px">+ 新建对话框</button>
+      </div>`;
+  } else {
+    const clip = ch.stagedClipboard;
+    const clipItems = clip?.items || [];
+    const clipSummary = clip
+      ? clip.kind === 'image'
+        ? `剪贴板图片 (${clip.width || '?'}×${clip.height || '?'})`
+        : clip.kind === 'audio'
+          ? '剪贴板音频片段'
+          : `${clipItems.slice(0, 2).map((x) => `${x.name}${x.isDir ? ' (文件夹)' : x.size ? ` (${formatBytes(x.size)})` : ''}`).join('、')}${clipItems.length > 2 ? ` 等 ${clipItems.length} 项` : ''}`
+      : '';
+
+    mainHtml = `
+      <div class="chat-head">
+        <div class="chat-head-left">
+          <button class="icon-btn chat-mobile-back" id="chatMobileBackBtn" title="返回对话列表">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <div style="min-width:0;flex:1">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <strong style="font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(activeDialog.name)}</strong>
+              <span class="pill pill-neutral" style="font-size:11px;padding:1px 7px">${ch.messages.length} 条记录</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(ch.activeFolderPath || activeDialog.folderPath || '')}">
+              独立文件夹：${escapeHtml(ch.activeFolderPath || activeDialog.folderPath || '')}
+            </div>
+          </div>
+        </div>
+        <div class="chat-head-actions">
+          <select id="chatSyncTargetSelect" class="select" style="width:auto;max-width:190px;padding:5px 8px;font-size:12px" title="选择同步发送目标设备">
+            <option value="__auto__" ${ch.syncTargetId === '__auto__' ? 'selected' : ''}>
+              ${syncPeer && ch.syncTargetId === '__auto__' ? `自动同步：${escapeHtml(syncPeer.deviceName)}` : '自动同步（无在线设备则存本机）'}
+            </option>
+            <option value="__local__" ${ch.syncTargetId === '__local__' ? 'selected' : ''}>仅保存在本机对话目录</option>
+            ${pairedPeers
+              .map(
+                (p) => `<option value="${escapeHtml(p.deviceId)}" ${ch.syncTargetId === p.deviceId ? 'selected' : ''}>同步至：${escapeHtml(p.deviceName)}${p.online ? ' (在线)' : ' (离线)'}</option>`
+              )
+              .join('')}
+          </select>
+          <button class="btn btn-primary btn-sm" id="chatOpenFolderBtn" title="在系统文件管理中打开该对话框独立文件夹">打开文件夹</button>
+          <button class="btn btn-secondary btn-sm" id="chatRenameBtn">重命名</button>
+          <button class="btn btn-danger btn-sm" id="chatDeleteCurBtn">彻底删除</button>
+        </div>
+      </div>
+
+      <div class="chat-messages" id="chatMessagesScroll">
+        ${ch.loading
+          ? `<div class="empty-state">正在加载对话记录...</div>`
+          : ch.messages.length === 0
+            ? `<div class="empty-state" style="margin:auto">
+                <div style="font-weight:600;color:var(--text-secondary)">「${escapeHtml(activeDialog.name)}」已就绪</div>
+                <div style="font-size:12.5px;max-width:360px">像微信文件传输助手一样打字发消息、拖拽文件、Ctrl+V 粘贴截图/文件，或点击下方「读取剪贴板」直接发送系统剪贴板里的文字、图片、视频、音频和任意文件</div>
+              </div>`
+            : ch.messages.map((m) => renderChatBubbleHtml(activeDialog.id, m, syncPeer)).join('')}
+      </div>
+
+      ${clip
+        ? `<div class="chat-clip-banner">
+            <div style="min-width:0;flex:1">
+              <strong>已读取系统剪贴板：</strong>${escapeHtml(clipSummary)}
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0">
+              <button class="btn btn-accent btn-sm" id="chatSendClipNowBtn">立即发送到对话</button>
+              <button class="btn btn-secondary btn-sm" id="chatCancelClipBtn">取消</button>
+            </div>
+          </div>`
+        : ''}
+
+      <div class="chat-composer">
+        <div class="chat-composer-tools">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-secondary btn-sm" id="chatPickFileBtn" title="发送任意文件（文档/压缩包/安装包/视频/图片/音频）">发送文件</button>
+            <button class="btn btn-secondary btn-sm" id="chatPickMediaBtn" title="快捷选择图片、视频或音频">图片/视频/音频</button>
+            <button class="btn btn-accent btn-sm" id="chatReadClipBtn" title="直接读取系统剪贴板中复制的文字、截图、视频、音频或任意文件">读取剪贴板</button>
+          </div>
+          <span class="hide-mobile" style="font-size:11.5px;color:var(--text-muted)">支持 Ctrl+V 粘贴截图/文件 · 拖拽文件至此 · Enter 发送</span>
+        </div>
+        <div class="chat-composer-row">
+          <textarea id="chatComposerInput" class="chat-textarea" rows="1" placeholder="输入文字消息，或直接 Ctrl+V 粘贴截图/文件...">${escapeHtml(draft)}</textarea>
+          <button class="btn btn-primary" id="chatSendTextBtn" style="height:44px;padding:0 18px">发送</button>
+        </div>
+      </div>`;
+  }
+
+  root.innerHTML = `
+    ${renderAndroidStoragePermWarning()}
+    <div class="chat-shell ${ch.mobileShowThread && activeDialog ? 'mobile-thread' : ''}">
+      <aside class="chat-sidebar">
+        <div class="chat-sidebar-head">
+          <div class="chat-sidebar-top">
+            <strong style="font-size:14.5px">传输助手 (${ch.dialogs.length})</strong>
+            <div style="display:flex;gap:5px">
+              <button class="btn btn-primary btn-sm" style="padding:4px 9px;font-size:12px" id="chatCreateBtn">+ 新建</button>
+              <button class="btn ${ch.manageMode ? 'btn-accent' : 'btn-secondary'} btn-sm" style="padding:4px 9px;font-size:12px" id="chatToggleManageBtn">${ch.manageMode ? '退出' : '管理'}</button>
+            </div>
+          </div>
+          <input id="chatSearchInput" class="input" placeholder="筛选对话框..." value="${escapeHtml(ch.search)}" style="padding:6px 10px;font-size:12.5px" />
+        </div>
+        ${batchStripHtml}
+        <div class="chat-dialog-list">${dialogListHtml}</div>
+      </aside>
+
+      <section class="chat-main" id="chatMainDropArea">
+        ${mainHtml}
+      </section>
+    </div>`;
+
+  bindAndroidPermBannerEvent();
+
+  document.getElementById('chatCreateBtn')?.addEventListener('click', openCreateChatModal);
+  document.getElementById('chatEmptyCreateBtn')?.addEventListener('click', openCreateChatModal);
+  document.getElementById('chatMainCreateBtn')?.addEventListener('click', openCreateChatModal);
+
+  document.getElementById('chatToggleManageBtn')?.addEventListener('click', () => {
+    appState.chat.manageMode = !appState.chat.manageMode;
+    if (!appState.chat.manageMode) appState.chat.selectedDialogIds.clear();
+    renderCurrentView();
+  });
+  document.getElementById('chatExitManageBtn')?.addEventListener('click', () => {
+    appState.chat.manageMode = false;
+    appState.chat.selectedDialogIds.clear();
+    renderCurrentView();
+  });
+  document.getElementById('chatSelAllBtn')?.addEventListener('click', () => {
+    for (const d of filteredDialogs) appState.chat.selectedDialogIds.add(d.id);
+    renderCurrentView();
+  });
+  document.getElementById('chatInvSelBtn')?.addEventListener('click', () => {
+    for (const d of filteredDialogs) {
+      if (appState.chat.selectedDialogIds.has(d.id)) appState.chat.selectedDialogIds.delete(d.id);
+      else appState.chat.selectedDialogIds.add(d.id);
+    }
+    renderCurrentView();
+  });
+  document.getElementById('chatBatchDelBtn')?.addEventListener('click', () => {
+    confirmDeleteChats([...appState.chat.selectedDialogIds]);
+  });
+
+  document.getElementById('chatSearchInput')?.addEventListener('input', (e) => {
+    appState.chat.search = e.target.value;
+    renderCurrentView();
+    const inp = document.getElementById('chatSearchInput');
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    }
+  });
+
+  root.querySelectorAll('[data-chat-chk-id]').forEach((chk) => {
+    chk.addEventListener('click', (e) => e.stopPropagation());
+    chk.addEventListener('change', (e) => {
+      const id = chk.dataset.chatChkId;
+      if (e.target.checked) appState.chat.selectedDialogIds.add(id);
+      else appState.chat.selectedDialogIds.delete(id);
+      renderCurrentView();
+    });
+  });
+
+  root.querySelectorAll('[data-chat-select-id]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const id = el.dataset.chatSelectId;
+      if (appState.chat.manageMode) {
+        if (appState.chat.selectedDialogIds.has(id)) appState.chat.selectedDialogIds.delete(id);
+        else appState.chat.selectedDialogIds.add(id);
+        renderCurrentView();
+        return;
+      }
+      appState.chat.activeChatId = id;
+      appState.chat.mobileShowThread = true;
+      appState.chat.stagedClipboard = null;
+      loadChatMessages(id, true);
+    });
+  });
+
+  if (!activeDialog) return;
+
+  document.getElementById('chatMobileBackBtn')?.addEventListener('click', () => {
+    appState.chat.mobileShowThread = false;
+    renderCurrentView();
+  });
+
+  document.getElementById('chatSyncTargetSelect')?.addEventListener('change', (e) => {
+    appState.chat.syncTargetId = e.target.value;
+    renderCurrentView();
+  });
+
+  document.getElementById('chatOpenFolderBtn')?.addEventListener('click', () => openChatFolder(activeDialog.id));
+  document.getElementById('chatRenameBtn')?.addEventListener('click', () => openRenameChatModal(activeDialog));
+  document.getElementById('chatDeleteCurBtn')?.addEventListener('click', () => confirmDeleteChats([activeDialog.id]));
+
+  document.getElementById('chatPickFileBtn')?.addEventListener('click', () => {
+    appState.pickerMode = 'chat-file';
+    document.getElementById('hiddenFileInput').click();
+  });
+  document.getElementById('chatPickMediaBtn')?.addEventListener('click', () => {
+    document.getElementById('hiddenChatMediaInput')?.click();
+  });
+  document.getElementById('chatReadClipBtn')?.addEventListener('click', () => inspectClipboardForChat());
+  document.getElementById('chatSendClipNowBtn')?.addEventListener('click', () => sendClipboardToChat(activeDialog.id));
+  document.getElementById('chatCancelClipBtn')?.addEventListener('click', () => {
+    appState.chat.stagedClipboard = null;
+    renderCurrentView();
+  });
+
+  const ta = document.getElementById('chatComposerInput');
+  const sendNow = () => {
+    if (!ta) return;
+    const val = ta.value;
+    if (!val.trim()) {
+      if (appState.chat.stagedClipboard) {
+        sendClipboardToChat(activeDialog.id);
+      }
+      return;
+    }
+    sendChatText(activeDialog.id, val);
+  };
+
+  if (ta) {
+    const autoResize = () => {
+      ta.style.height = 'auto';
+      ta.style.height = `${Math.min(150, Math.max(44, ta.scrollHeight))}px`;
+    };
+    autoResize();
+    ta.addEventListener('input', () => {
+      appState.chat.draftByChat[activeDialog.id] = ta.value;
+      autoResize();
+    });
+    ta.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        sendNow();
+      }
+    });
+    ta.addEventListener('paste', (e) => {
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const pastedFiles = [];
+      if (cd.files && cd.files.length > 0) {
+        for (const f of cd.files) pastedFiles.push(f);
+      } else if (cd.items && cd.items.length > 0) {
+        for (const it of cd.items) {
+          if (it.kind === 'file') {
+            const f = it.getAsFile();
+            if (f) pastedFiles.push(f);
+          }
+        }
+      }
+      if (pastedFiles.length > 0) {
+        e.preventDefault();
+        sendChatFiles(activeDialog.id, pastedFiles);
+      }
+    });
+  }
+  document.getElementById('chatSendTextBtn')?.addEventListener('click', sendNow);
+
+  // Drag & drop files directly into chat conversation
+  const dropArea = document.getElementById('chatMainDropArea');
+  if (dropArea) {
+    dropArea.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropArea.classList.add('drag-over');
+    });
+    dropArea.addEventListener('dragleave', () => dropArea.classList.remove('drag-over'));
+    dropArea.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      dropArea.classList.remove('drag-over');
+      const items = await extractDroppedFiles(e.dataTransfer);
+      if (items.length > 0) {
+        sendChatFiles(activeDialog.id, items.map((x) => x.file));
+      }
+    });
+  }
+
+  // Message bubble action bindings
+  root.querySelectorAll('[data-chat-ext-url]').forEach((a) => {
+    a.addEventListener('click', (e) => {
+      if (appState.local?.self?.platform === 'windows') {
+        e.preventDefault();
+        apiJson('/api/v1/local/system/open-url', { method: 'POST', body: JSON.stringify({ url: a.dataset.chatExtUrl }) }).catch(() => {});
+      }
+    });
+  });
+
+  root.querySelectorAll('[data-chat-copy-msg]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const m = appState.chat.messages.find((x) => x.id === btn.dataset.chatCopyMsg);
+      if (m?.text) copyText(m.text, '已复制消息内容');
+    });
+  });
+
+  root.querySelectorAll('[data-chat-preview-msg]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const m = appState.chat.messages.find((x) => x.id === el.dataset.chatPreviewMsg);
+      if (m && m.kind === 'file') previewChatFileMessage(activeDialog.id, m);
+    });
+  });
+
+  root.querySelectorAll('[data-chat-locate-file]').forEach((btn) => {
+    btn.addEventListener('click', () => openChatFolder(activeDialog.id, btn.dataset.chatLocateFile, false));
+  });
+
+  root.querySelectorAll('[data-chat-sysopen-file]').forEach((btn) => {
+    btn.addEventListener('click', () => openChatFolder(activeDialog.id, btn.dataset.chatLocateFile || btn.dataset.chatSysopenFile, true));
+  });
+
+  root.querySelectorAll('[data-chat-sync-msg]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const tp = getChatSyncPeer();
+      if (!tp) return showToast('当前没有在线的已配对设备', 'info');
+      try {
+        await apiJson('/api/v1/local/chats/sync-message', {
+          method: 'POST',
+          body: JSON.stringify({ chatId: activeDialog.id, messageId: btn.dataset.chatSyncMsg, targetPeer: buildChatPeerPayload(tp) }),
+        });
+        await loadChatDialogs(true, true);
+        showToast(`已同步发送至「${tp.deviceName}」`, 'success');
+      } catch (err) {
+        if (err.status === 401) await invalidateDeadPeerToken(tp);
+        showToast(err.message, 'error');
+      }
+    });
+  });
+
+  root.querySelectorAll('[data-chat-del-msg]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const m = appState.chat.messages.find((x) => x.id === btn.dataset.chatDelMsg);
+      if (!m) return;
+      if (m.kind === 'file') {
+        openConfirmModal({
+          title: `删除文件消息「${m.fileName}」？`,
+          message: '将同时从该对话框的独立文件夹中永久删除此文件。',
+          confirmText: '彻底删除',
+          danger: true,
+          onConfirm: async () => {
+            await apiJson('/api/v1/local/chats/delete-message', {
+              method: 'POST',
+              body: JSON.stringify({ chatId: activeDialog.id, messageId: m.id }),
+            });
+            await loadChatDialogs(true, true);
+            showToast('已删除该条消息及对应文件');
+          },
+        });
+      } else {
+        await apiJson('/api/v1/local/chats/delete-message', {
+          method: 'POST',
+          body: JSON.stringify({ chatId: activeDialog.id, messageId: m.id }),
+        });
+        await loadChatDialogs(true, true);
+        showToast('已删除该条消息');
+      }
+    });
+  });
+}
+
 // ---------------- View 4: Connect & Offline Hotspot ----------------
 
 function renderConnectView(root) {
@@ -3229,14 +4220,14 @@ function renderSettingsView(root) {
           <h3 class="card-title">关于 轻传 AirLink</h3>
           <p class="card-subtitle">轻量、开源、零压缩的跨端局域网与热点无损互传软件</p>
         </div>
-        <span class="pill pill-accent">v${escapeHtml(self.version || '1.4.0')}</span>
+        <span class="pill pill-accent">v${escapeHtml(self.version || '1.5.0')}</span>
       </div>
       <div class="toggle-row">
         <div>
           <div style="font-weight:600">当前软件版本</div>
           <div style="font-size:12.5px;color:var(--text-secondary)">${isWin ? 'Windows 独立桌面版' : 'Android 原生客户端'} · 协议版本 airlink-v1</div>
         </div>
-        <span style="font-family:var(--font-mono);font-weight:650">v${escapeHtml(self.version || '1.4.0')}</span>
+        <span style="font-family:var(--font-mono);font-weight:650">v${escapeHtml(self.version || '1.5.0')}</span>
       </div>
       <div class="toggle-row" style="flex-wrap:wrap">
         <div style="min-width:0;flex:1 1 220px">

@@ -1,6 +1,6 @@
 {
   "name": "airlink-transfer",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "轻传 AirLink — 跨平台零压缩局域网/热点无损互传与无线文件管理",
   "type": "module",
   "license": "MIT",

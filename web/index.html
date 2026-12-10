@@ -92,6 +92,7 @@
           </button>
           <div class="nav-tabs" id="desktopNav" role="tablist">
             <button class="nav-tab active" data-tab="transfer" type="button">无损互传</button>
+            <button class="nav-tab" data-tab="chat" type="button">传输助手</button>
             <button class="nav-tab" data-tab="files" type="button">无线文件</button>
             <button class="nav-tab" data-tab="history" type="button">收发文件</button>
             <button class="nav-tab" data-tab="connect" type="button">连接与热点</button>
@@ -117,6 +118,10 @@
       <button class="mobile-nav-btn active" data-tab="transfer" type="button">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
         <span>互传</span>
+      </button>
+      <button class="mobile-nav-btn" data-tab="chat" type="button">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>助手</span>
       </button>
       <button class="mobile-nav-btn" data-tab="files" type="button">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
@@ -151,6 +156,7 @@
 
   <!-- Hidden File Inputs -->
   <input type="file" id="hiddenFileInput" multiple class="hidden" />
+  <input type="file" id="hiddenChatMediaInput" accept="image/*,video/*,audio/*" multiple class="hidden" />
   <input type="file" id="hiddenFolderInput" webkitdirectory directory multiple class="hidden" />
 
   <script type="module" src="/app.js"></script>

@@ -57,7 +57,7 @@ data class PendingPairRequest(
 class PeerConfig(private val context: Context) {
     companion object {
         const val PROTOCOL_VERSION = "airlink-v1"
-        const val APP_VERSION = "1.4.0"
+        const val APP_VERSION = "1.5.0"
         const val REPO_URL = "https://github.com/hlp02140/AirLink"
         const val DEFAULT_HTTP_PORT = 52384
         const val DISCOVERY_UDP_PORT = 52385

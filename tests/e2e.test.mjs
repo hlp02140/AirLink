@@ -425,6 +425,142 @@ async function runTests() {
     const stAfterForget = await (await fetch(`${peerA.localUrl}/api/v1/local/state`)).json();
     assert.equal(stAfterForget.trustedPeers.filter((p) => p.deviceName === 'vivo V2307A').length, 0);
 
+    console.log('=== 7. v1.5.0 传输助手多对话框、独立文件夹、跨端实时同步与彻底删除测试 ===');
+    // 7.1 Default dialog created with independent folder & transcript
+    const initChatsA = await (await fetch(`${peerA.localUrl}/api/v1/local/chats`)).json();
+    assert.equal(initChatsA.ok, true);
+    assert.equal(initChatsA.dialogs.length, 1);
+    assert.equal(initChatsA.dialogs[0].name, '文件传输助手');
+    assert.ok(fs.existsSync(initChatsA.dialogs[0].folderPath), 'Default dialog independent folder must exist');
+    assert.ok(fs.existsSync(path.join(initChatsA.dialogs[0].folderPath, '聊天记录.txt')));
+
+    // 7.2 Create two custom-named dialogs with independent folders
+    const createChat1 = await (
+      await fetch(`${peerA.localUrl}/api/v1/local/chats/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '工作项目资料' }),
+      })
+    ).json();
+    assert.equal(createChat1.ok, true);
+    const chatWork = createChat1.dialog;
+    assert.ok(fs.existsSync(chatWork.folderPath));
+    assert.notEqual(chatWork.folderPath, initChatsA.dialogs[0].folderPath);
+
+    const createChat2 = await (
+      await fetch(`${peerA.localUrl}/api/v1/local/chats/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '临时剪贴板中转' }),
+      })
+    ).json();
+    const chatTemp = createChat2.dialog;
+    assert.ok(fs.existsSync(chatTemp.folderPath));
+
+    // 7.3 Send text message from Peer A -> synced live to Peer B (auto-creates matching dialog & folder on Peer B)
+    const sendTextRes = await (
+      await fetch(`${peerA.localUrl}/api/v1/local/chats/send-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chatId: chatWork.id,
+          text: '你好轻传，请查收今日资料 https://github.com/hlp02140/AirLink',
+          targetPeer: {
+            deviceId: peerB.configStore.state.deviceId,
+            deviceName: '模拟设备-B',
+            host: '127.0.0.1',
+            port: portB,
+            token: tokenForB,
+          },
+        }),
+      })
+    ).json();
+    assert.equal(sendTextRes.ok, true);
+    assert.equal(sendTextRes.synced, true, 'Chat text should sync to paired Peer B');
+    assert.ok(fs.readFileSync(path.join(chatWork.folderPath, '聊天记录.txt'), 'utf8').includes('请查收今日资料'));
+
+    // Verify Peer B auto-created matching dialog & independent folder with the received text
+    const chatsB = await (await fetch(`${peerB.localUrl}/api/v1/local/chats`)).json();
+    const workOnB = chatsB.dialogs.find((d) => d.id === chatWork.id || d.name === '工作项目资料');
+    assert.ok(workOnB, 'Peer B must auto-create matching dialog on incoming text');
+    assert.ok(fs.existsSync(path.join(workOnB.folderPath, '聊天记录.txt')));
+    assert.ok(fs.readFileSync(path.join(workOnB.folderPath, '聊天记录.txt'), 'utf8').includes('请查收今日资料'));
+
+    // 7.4 Send lossless binary file (.apk / .zip) in chat -> verified SHA-256 on both Peer A & Peer B folders
+    const chatApkBytes = crypto.randomBytes(128 * 1024 + 77);
+    const chatApkSha = nodeSha256(chatApkBytes);
+    const chatFileQs = new URLSearchParams({
+      chatId: chatWork.id,
+      name: '测试安装包_v1.5.apk',
+      sha256: chatApkSha,
+      targetHost: '127.0.0.1',
+      targetPort: String(portB),
+      targetToken: tokenForB,
+      targetDeviceId: peerB.configStore.state.deviceId,
+      targetName: '模拟设备-B',
+    });
+    const sendChatFileRes = await (
+      await fetch(`${peerA.localUrl}/api/v1/local/chats/send-file?${chatFileQs.toString()}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: chatApkBytes,
+      })
+    ).json();
+    assert.equal(sendChatFileRes.ok, true);
+    assert.equal(sendChatFileRes.synced, true);
+    assert.equal(sendChatFileRes.message.sha256, chatApkSha);
+    assert.equal(Buffer.compare(fs.readFileSync(path.join(chatWork.folderPath, '测试安装包_v1.5.apk')), chatApkBytes), 0);
+    assert.equal(Buffer.compare(fs.readFileSync(path.join(workOnB.folderPath, '测试安装包_v1.5.apk')), chatApkBytes), 0);
+
+    // 7.5 Rename dialog -> folder on disk renamed cleanly and file still streams cleanly
+    const oldWorkDir = chatWork.folderPath;
+    const renamedRes = await (
+      await fetch(`${peerA.localUrl}/api/v1/local/chats/rename`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chatId: chatWork.id, name: '2026项目归档' }),
+      })
+    ).json();
+    assert.equal(renamedRes.ok, true);
+    const newWorkDir = renamedRes.dialog.folderPath;
+    assert.ok(!fs.existsSync(oldWorkDir), 'Old folder should be renamed away');
+    assert.ok(fs.existsSync(path.join(newWorkDir, '测试安装包_v1.5.apk')), 'File must live inside renamed folder');
+    const chatFileGet = await fetch(
+      `${peerA.localUrl}/api/v1/local/chats/file?chatId=${encodeURIComponent(chatWork.id)}&fileName=${encodeURIComponent('测试安装包_v1.5.apk')}`
+    );
+    assert.equal(chatFileGet.status, 200);
+    assert.equal(Buffer.compare(Buffer.from(await chatFileGet.arrayBuffer()), chatApkBytes), 0);
+
+    // 7.6 Delete single file message -> removes file from disk too
+    const delMsgRes = await fetch(`${peerA.localUrl}/api/v1/local/chats/delete-message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: chatWork.id, messageId: sendChatFileRes.message.id }),
+    });
+    assert.equal(delMsgRes.status, 200);
+    assert.ok(!fs.existsSync(path.join(newWorkDir, '测试安装包_v1.5.apk')), 'Deleted file message must delete file on disk');
+
+    // 7.7 Batch hard-delete dialogs -> wipes BOTH independent folders and all contents completely
+    const batchDelChats = await (
+      await fetch(`${peerA.localUrl}/api/v1/local/chats/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chatIds: [chatWork.id, chatTemp.id] }),
+      })
+    ).json();
+    assert.equal(batchDelChats.ok, true);
+    assert.equal(batchDelChats.deletedCount, 2);
+    assert.ok(!fs.existsSync(newWorkDir), 'Hard-deleted dialog folder 1 must be completely removed');
+    assert.ok(!fs.existsSync(chatTemp.folderPath), 'Hard-deleted dialog folder 2 must be completely removed');
+
+    // 7.8 Native OS clipboard inspect endpoint succeeds without error
+    const clipInspect = await fetch(`${peerA.localUrl}/api/v1/local/clipboard/inspect`);
+    assert.equal(clipInspect.status, 200);
+    const clipData = await clipInspect.json();
+    assert.equal(clipData.ok, true);
+    assert.ok(['empty', 'text', 'files', 'image', 'audio'].includes(clipData.kind));
+    console.log('  [PASS] 传输助手独立文件夹、文字/文件跨端无损同步、重命名、批量彻底删除与剪贴板接口全部通过');
+
     // Verify mutual hard-delete unpair endpoint wipes credentials on target peer
     const unpairPeerRes = await fetch(`${peerB.localUrl}/api/v1/pair/unpair`, {
       method: 'POST',
@@ -454,7 +590,7 @@ async function runTests() {
     assert.equal(afterRevoke.status, 401, 'Revoked token must immediately fail');
     console.log('  [PASS] WebDAV Class-2、离线文档预览、缩略图封面与令牌实时撤销全部通过');
 
-    console.log('\n全部端到端测试通过 (6/6) ✓');
+    console.log('\n全部端到端测试通过 (7/7) ✓');
   } finally {
     await peerA.close();
     await peerB.close();
