@@ -24,6 +24,8 @@ const appState = {
   hotspotSubTab: 'host', // host | client
   queueTab: 'sent', // sent | received
   historyFilter: 'received', // received | sent | all
+  historySelectMode: false,
+  selectedTransferIds: new Set(),
   uploadQueue: [],
   chat: {
     baseDir: '',
@@ -561,6 +563,9 @@ function connectSse() {
       loadChatDialogs(true, true).catch(() => {});
     }
   });
+  eventSource.addEventListener('share_received', () => {
+    checkAndOpenPendingShareModal().catch(() => {});
+  });
   eventSource.onerror = () => {
     try { eventSource.close(); } catch {}
     eventSource = null;
@@ -677,6 +682,10 @@ async function bootstrap() {
       await loadLocalState();
       connectSse();
       apiJson('/api/v1/local/discover', { method: 'POST' }).catch(() => {});
+      window.__airlinkOnShareReceived = () => {
+        checkAndOpenPendingShareModal().catch(() => {});
+      };
+      checkAndOpenPendingShareModal().catch(() => {});
     } else {
       await initRemoteBrowserMode(info);
     }
@@ -886,7 +895,7 @@ function renderChrome() {
     document.getElementById('selfNameDisplay').textContent = self.deviceName;
     document.getElementById('selfIpDisplay').textContent = `${network.preferredIp}:${self.port}`;
     const brandSub = document.getElementById('brandSub');
-    if (brandSub) brandSub.textContent = `原样无损 · v${self.version || '1.5.0'}`;
+    if (brandSub) brandSub.textContent = `原样无损 · v${self.version || '1.6.0'}`;
     const badge = document.getElementById('selfPermBadge');
     badge.textContent = self.allowWrite ? '允许修改' : '仅只读';
     badge.className = `pill ${self.allowWrite ? 'pill-success' : 'pill-warning'}`;
@@ -1593,6 +1602,12 @@ function renderTransferView(root) {
       <div class="dropzone-actions">
         <button class="btn btn-primary" id="btnPickFiles" ${canSend ? '' : 'disabled'}>选择文件发送</button>
         <button class="btn btn-secondary" id="btnPickFolder" ${canSend ? '' : 'disabled'}>选择整个文件夹</button>
+        ${appState.isLocalHost && appState.local?.self?.platform === 'android'
+          ? `<button class="btn btn-accent" id="btnPickInstalledApps" ${canSend ? '' : 'disabled'}>传输已安装应用</button>`
+          : ''}
+        ${appState.isLocalHost && appState.local?.self?.platform !== 'android' && canSend && target?.platform === 'android'
+          ? `<button class="btn btn-accent" id="btnPullAndroidApps">提取手机已安装应用</button>`
+          : ''}
       </div>
       ${!canSend && target?.isSelf ? `<div class="pill pill-neutral">当前选中的是本机预览，请在左侧选择另一台设备进行互传</div>` : ''}
       ${!canSend && target && !target.paired ? `<div class="pill pill-warning">请先点击上方“立即配对连接”完成首次安全配对</div>` : ''}
@@ -1626,6 +1641,12 @@ function renderTransferView(root) {
   document.getElementById('btnPickFolder')?.addEventListener('click', () => {
     appState.pickerMode = 'transfer';
     document.getElementById('hiddenFolderInput').click();
+  });
+  document.getElementById('btnPickInstalledApps')?.addEventListener('click', () => {
+    if (canSend) openInstalledAppsModal({ mode: 'transfer', targetPeer: target });
+  });
+  document.getElementById('btnPullAndroidApps')?.addEventListener('click', () => {
+    if (canSend) openInstalledAppsModal({ mode: 'pull-receive', targetPeer: target });
   });
   document.getElementById('btnClearFinishedQueue')?.addEventListener('click', () => {
     appState.uploadQueue = appState.uploadQueue.filter((q) => ['hashing', 'uploading', 'verifying'].includes(q.status));
@@ -1699,12 +1720,14 @@ function renderSentQueueItem(q) {
           ${q.status === 'uploading' ? `<button class="btn btn-secondary btn-sm" data-cancel-qid="${escapeHtml(q.id)}">取消传输</button>` : ''}
           <button class="btn btn-secondary btn-sm" data-preview-qid="${escapeHtml(q.id)}">预览查看</button>
           ${q.status === 'done' ? `<button class="btn btn-secondary btn-sm" data-locate-qid="${escapeHtml(q.id)}">打开所在位置</button>` : ''}
+          ${q.status !== 'uploading' ? `<button class="btn btn-danger btn-sm" data-remove-qid="${escapeHtml(q.id)}">移除</button>` : ''}
         </div>
       </div>
     </div>`;
 }
 
-function renderTransferRecordCard(t) {
+function renderTransferRecordCard(t, opts = {}) {
+  const { selectable = false, checked = false } = opts || {};
   const isRecv = t.direction !== 'sent';
   const mime = guessClientMime(t.fileName, t.mime);
   const cached = sessionSentCache.get(t.id);
@@ -1755,7 +1778,8 @@ function renderTransferRecordCard(t) {
   });
 
   return `
-    <div class="record-card">
+    <div class="record-card ${checked ? 'selected-card' : ''}" ${selectable ? `data-toggle-card-tid="${escapeHtml(t.id)}" style="cursor:pointer"` : ''}>
+      ${selectable ? `<input type="checkbox" class="file-check" data-chk-tid="${escapeHtml(t.id)}" ${checked ? 'checked' : ''} style="margin-top:4px;flex-shrink:0" />` : ''}
       <div class="record-thumb" data-preview-tid="${escapeHtml(t.id)}" title="点击预览">${thumbHtml}</div>
       <div class="record-body">
         <div class="transfer-name" title="${escapeHtml(t.fileName)}">${escapeHtml(t.fileName)}</div>
@@ -1770,6 +1794,7 @@ function renderTransferRecordCard(t) {
         <div class="record-actions">
           <button class="btn btn-secondary btn-sm" data-preview-tid="${escapeHtml(t.id)}">预览查看</button>
           <button class="btn btn-secondary btn-sm" data-locate-tid="${escapeHtml(t.id)}">打开文件所在位置</button>
+          ${appState.isLocalHost ? `<button class="btn btn-danger btn-sm" data-del-tid="${escapeHtml(t.id)}">删除</button>` : ''}
         </div>
       </div>
     </div>`;
@@ -1839,7 +1864,101 @@ function bindQueueAndRecordEvents(root) {
   });
 
   root.querySelectorAll('[data-copy-sha]').forEach((btn) => {
-    btn.addEventListener('click', () => copyText(btn.dataset.copySha, '已复制完整 SHA-256 校验值'));
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      copyText(btn.dataset.copySha, '已复制完整 SHA-256 校验值');
+    });
+  });
+
+  root.querySelectorAll('[data-remove-qid]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const qid = btn.dataset.removeQid;
+      appState.uploadQueue = appState.uploadQueue.filter((q) => q.id !== qid);
+      renderCurrentView();
+      showToast('已从实时队列中移除');
+    });
+  });
+
+  root.querySelectorAll('[data-del-tid]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      confirmDeleteTransfers([btn.dataset.delTid]);
+    });
+  });
+
+  root.querySelectorAll('[data-chk-tid]').forEach((chk) => {
+    chk.addEventListener('click', (e) => e.stopPropagation());
+    chk.addEventListener('change', (e) => {
+      const id = chk.dataset.chkTid;
+      if (e.target.checked) appState.selectedTransferIds.add(id);
+      else appState.selectedTransferIds.delete(id);
+      renderCurrentView();
+    });
+  });
+
+  root.querySelectorAll('[data-toggle-card-tid]').forEach((card) => {
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('button') || e.target.closest('input') || e.target.closest('[data-preview-tid]')) return;
+      const id = card.dataset.toggleCardTid;
+      if (appState.selectedTransferIds.has(id)) appState.selectedTransferIds.delete(id);
+      else appState.selectedTransferIds.add(id);
+      renderCurrentView();
+    });
+  });
+}
+
+function confirmDeleteTransfers(ids) {
+  const cleanIds = (ids || []).filter(Boolean);
+  if (cleanIds.length === 0) return;
+  const all = appState.local?.transfers || [];
+  const matched = cleanIds.map((id) => all.find((t) => t.id === id)).filter(Boolean);
+  const hasLocalRecvFiles = matched.some((t) => t.direction === 'received' && t.savedPath);
+  const title = cleanIds.length === 1
+    ? `删除传输记录「${matched[0]?.fileName || ''}」？`
+    : `确认批量删除 ${cleanIds.length} 条传输记录？`;
+
+  openModal(`
+    <div class="modal-head">
+      <div class="card-title">${escapeHtml(title)}</div>
+      <button class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <div class="modal-body">
+      <p style="margin:0;color:var(--text-secondary)">默认仅删除界面中的传输历史记录，不会影响你手机或电脑里已经保存的文件。</p>
+      ${hasLocalRecvFiles
+        ? `<label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--border);cursor:pointer;font-size:13px">
+            <input type="checkbox" id="chkDelTransferFiles" class="file-check" style="margin-top:2px" />
+            <span>同时彻底删除所选「已接收」记录对应的本地磁盘文件（不可恢复）</span>
+          </label>`
+        : ''}
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" data-close-modal>取消</button>
+      <button class="btn btn-danger" id="btnConfirmDelTransfers">确认删除 (${cleanIds.length})</button>
+    </div>`);
+
+  document.getElementById('btnConfirmDelTransfers')?.addEventListener('click', async () => {
+    const deleteLocalFiles = Boolean(document.getElementById('chkDelTransferFiles')?.checked);
+    try {
+      const res = await apiJson('/api/v1/local/transfer/delete', {
+        method: 'POST',
+        body: JSON.stringify({ ids: cleanIds, deleteLocalFiles }),
+      });
+      for (const id of cleanIds) appState.selectedTransferIds.delete(id);
+      if (appState.selectedTransferIds.size === 0 && cleanIds.length > 1) {
+        appState.historySelectMode = false;
+      }
+      closeModal();
+      await loadLocalState();
+      showToast(
+        res.deletedFilesCount > 0
+          ? `已删除 ${res.deletedCount} 条记录及 ${res.deletedFilesCount} 个本地文件`
+          : `已删除 ${res.deletedCount} 条传输记录`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
   });
 }
 
@@ -2501,6 +2620,7 @@ function renderFilesView(root) {
           </select>
           <button class="btn ${fm.selectMode ? 'btn-accent' : 'btn-secondary'} btn-sm" id="fmToggleSelectBtn">${fm.selectMode ? '退出多选' : '多选'}</button>
           ${!isSelf && fm.allowWrite ? `<button class="btn btn-primary btn-sm" id="fmUploadFileBtn">上传文件</button>` : ''}
+          ${!isSelf && appState.isLocalHost && target.platform === 'android' ? `<button class="btn btn-accent btn-sm" id="fmPullAppsBtn">提取已安装应用</button>` : ''}
           ${isSelf ? `<button class="btn btn-secondary btn-sm" id="fmOpenSysCurFolderBtn">系统文件管理打开</button>` : ''}
           ${fm.allowWrite ? `<button class="btn btn-secondary btn-sm" id="fmMkdirBtn">新建文件夹</button>` : ''}
           ${!isSelf ? `<button class="btn btn-secondary btn-sm" id="fmWebdavBtn">挂载为网络磁盘</button>` : ''}
@@ -2673,6 +2793,9 @@ function renderFilesView(root) {
     appState.pickerMode = 'fm-upload';
     document.getElementById('hiddenFileInput').click();
   });
+  document.getElementById('fmPullAppsBtn')?.addEventListener('click', () => {
+    openInstalledAppsModal({ mode: 'pull-receive', targetPeer: target });
+  });
 
   document.getElementById('fmMkdirBtn')?.addEventListener('click', () => {
     openInputModal({
@@ -2834,20 +2957,50 @@ function renderHistoryView(root) {
   const totalAll = recvList.length + sentCount;
   const recvDir = appState.local?.self?.receiveDir || '';
 
+  const visiblePersisted =
+    appState.historyFilter === 'received'
+      ? recvList
+      : appState.historyFilter === 'sent'
+        ? persistedSent
+        : (appState.local?.transfers || []);
+  const visibleIdSet = new Set(visiblePersisted.map((t) => t.id));
+  for (const sid of [...appState.selectedTransferIds]) {
+    if (!visibleIdSet.has(sid)) appState.selectedTransferIds.delete(sid);
+  }
+  const selCount = appState.selectedTransferIds.size;
+  const selectMode = appState.historySelectMode && visiblePersisted.length > 0;
+  const renderCard = (t) => renderTransferRecordCard(t, { selectable: selectMode, checked: appState.selectedTransferIds.has(t.id) });
+
+  const batchBarHtml = selectMode
+    ? `
+      <div class="batch-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:13px">已选 ${selCount} / ${visiblePersisted.length} 条</strong>
+          <button class="btn btn-secondary btn-sm" id="histSelAllBtn">全选</button>
+          <button class="btn btn-secondary btn-sm" id="histInvSelBtn">反选</button>
+          <button class="btn btn-secondary btn-sm" id="histClearSelBtn">清空</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-danger btn-sm" id="histBatchDelBtn" ${selCount === 0 ? 'disabled' : ''}>删除所选 (${selCount})</button>
+          <button class="btn btn-secondary btn-sm" id="histExitSelBtn">完成</button>
+        </div>
+      </div>`
+    : '';
+
   let listHtml = '';
   if (appState.historyFilter === 'received') {
     listHtml = recvList.length === 0
       ? `<div class="empty-state">暂无已接收文件记录</div>`
-      : `<div class="queue-list">${recvList.map(renderTransferRecordCard).join('')}</div>`;
+      : `<div class="queue-list">${recvList.map(renderCard).join('')}</div>`;
   } else if (appState.historyFilter === 'sent') {
     listHtml = sentCount === 0
       ? `<div class="empty-state">暂无已发送文件记录</div>`
-      : `<div class="queue-list">${activeQueue.map(renderSentQueueItem).join('')}${persistedSent.map(renderTransferRecordCard).join('')}</div>`;
+      : `<div class="queue-list">${activeQueue.map(renderSentQueueItem).join('')}${persistedSent.map(renderCard).join('')}</div>`;
   } else {
     const allPersisted = appState.local?.transfers || [];
     listHtml = totalAll === 0
       ? `<div class="empty-state">暂无收发文件记录</div>`
-      : `<div class="queue-list">${activeQueue.map(renderSentQueueItem).join('')}${allPersisted.map(renderTransferRecordCard).join('')}</div>`;
+      : `<div class="queue-list">${activeQueue.map(renderSentQueueItem).join('')}${allPersisted.map(renderCard).join('')}</div>`;
   }
 
   root.innerHTML = `
@@ -2860,7 +3013,8 @@ function renderHistoryView(root) {
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button class="btn btn-primary btn-sm" id="btnOpenRecvDir">系统文件管理打开</button>
-          ${totalAll > 0 ? `<button class="btn btn-secondary btn-sm" id="btnClearHistory">清空记录</button>` : ''}
+          ${visiblePersisted.length > 0 ? `<button class="btn ${appState.historySelectMode ? 'btn-accent' : 'btn-secondary'} btn-sm" id="btnHistoryManageToggle">${appState.historySelectMode ? '退出批量' : '批量管理'}</button>` : ''}
+          ${totalAll > 0 ? `<button class="btn btn-secondary btn-sm" id="btnClearHistory">清空全部</button>` : ''}
         </div>
       </div>
 
@@ -2872,6 +3026,7 @@ function renderHistoryView(root) {
         </div>
       </div>
 
+      ${batchBarHtml}
       ${listHtml}
     </div>`;
 
@@ -2881,19 +3036,51 @@ function renderHistoryView(root) {
   root.querySelectorAll('[data-hfilter]').forEach((b) => {
     b.addEventListener('click', () => {
       appState.historyFilter = b.dataset.hfilter;
+      appState.selectedTransferIds.clear();
       pushNavState();
       renderHistoryView(root);
     });
   });
 
+  document.getElementById('btnHistoryManageToggle')?.addEventListener('click', () => {
+    appState.historySelectMode = !appState.historySelectMode;
+    if (!appState.historySelectMode) appState.selectedTransferIds.clear();
+    renderHistoryView(root);
+  });
+  document.getElementById('histExitSelBtn')?.addEventListener('click', () => {
+    appState.historySelectMode = false;
+    appState.selectedTransferIds.clear();
+    renderHistoryView(root);
+  });
+  document.getElementById('histSelAllBtn')?.addEventListener('click', () => {
+    for (const t of visiblePersisted) appState.selectedTransferIds.add(t.id);
+    renderHistoryView(root);
+  });
+  document.getElementById('histInvSelBtn')?.addEventListener('click', () => {
+    for (const t of visiblePersisted) {
+      if (appState.selectedTransferIds.has(t.id)) appState.selectedTransferIds.delete(t.id);
+      else appState.selectedTransferIds.add(t.id);
+    }
+    renderHistoryView(root);
+  });
+  document.getElementById('histClearSelBtn')?.addEventListener('click', () => {
+    appState.selectedTransferIds.clear();
+    renderHistoryView(root);
+  });
+  document.getElementById('histBatchDelBtn')?.addEventListener('click', () => {
+    confirmDeleteTransfers([...appState.selectedTransferIds]);
+  });
+
   document.getElementById('btnOpenRecvDir')?.addEventListener('click', () => openSystemFolder(recvDir));
   document.getElementById('btnClearHistory')?.addEventListener('click', () => {
     openConfirmModal({
-      title: '清空收发记录列表？',
-      message: '仅清空界面中的历史记录条目，不会删除本地已经保存的文件。',
+      title: '清空全部收发记录？',
+      message: '仅清空界面中的全部历史记录条目，不会删除本地已经保存的文件。',
       confirmText: '清空记录',
       onConfirm: async () => {
         await apiJson('/api/v1/local/transfer/history', { method: 'DELETE' });
+        appState.selectedTransferIds.clear();
+        appState.historySelectMode = false;
         await loadLocalState();
         showToast('已清空记录列表');
       },
@@ -3560,6 +3747,12 @@ function renderChatView(root) {
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             <button class="btn btn-secondary btn-sm" id="chatPickFileBtn" title="发送任意文件（文档/压缩包/安装包/视频/图片/音频）">发送文件</button>
             <button class="btn btn-secondary btn-sm" id="chatPickMediaBtn" title="快捷选择图片、视频或音频">图片/视频/音频</button>
+            ${appState.local?.self?.platform === 'android'
+              ? `<button class="btn btn-secondary btn-sm" id="chatPickAppsBtn" title="直接选择手机已安装应用发送到此对话">发送应用</button>`
+              : (() => {
+                  const androidPeer = (syncPeer?.platform === 'android' ? syncPeer : null) || pairedPeers.find((p) => p.platform === 'android' && p.online);
+                  return androidPeer ? `<button class="btn btn-secondary btn-sm" id="chatPullAppsBtn" title="从已配对手机提取已安装应用到此对话">提取手机应用</button>` : '';
+                })()}
             <button class="btn btn-accent btn-sm" id="chatReadClipBtn" title="直接读取系统剪贴板中复制的文字、截图、视频、音频或任意文件">读取剪贴板</button>
           </div>
           <span class="hide-mobile" style="font-size:11.5px;color:var(--text-muted)">支持 Ctrl+V 粘贴截图/文件 · 拖拽文件至此 · Enter 发送</span>
@@ -3683,6 +3876,13 @@ function renderChatView(root) {
   });
   document.getElementById('chatPickMediaBtn')?.addEventListener('click', () => {
     document.getElementById('hiddenChatMediaInput')?.click();
+  });
+  document.getElementById('chatPickAppsBtn')?.addEventListener('click', () => {
+    openInstalledAppsModal({ mode: 'chat', chatId: activeDialog.id, targetPeer: syncPeer });
+  });
+  document.getElementById('chatPullAppsBtn')?.addEventListener('click', () => {
+    const androidPeer = (syncPeer?.platform === 'android' ? syncPeer : null) || pairedPeers.find((p) => p.platform === 'android' && p.online);
+    if (androidPeer) openInstalledAppsModal({ mode: 'pull-chat', chatId: activeDialog.id, targetPeer: androidPeer });
   });
   document.getElementById('chatReadClipBtn')?.addEventListener('click', () => inspectClipboardForChat());
   document.getElementById('chatSendClipNowBtn')?.addEventListener('click', () => sendClipboardToChat(activeDialog.id));
@@ -4220,14 +4420,14 @@ function renderSettingsView(root) {
           <h3 class="card-title">关于 轻传 AirLink</h3>
           <p class="card-subtitle">轻量、开源、零压缩的跨端局域网与热点无损互传软件</p>
         </div>
-        <span class="pill pill-accent">v${escapeHtml(self.version || '1.5.0')}</span>
+        <span class="pill pill-accent">v${escapeHtml(self.version || '1.6.0')}</span>
       </div>
       <div class="toggle-row">
         <div>
           <div style="font-weight:600">当前软件版本</div>
           <div style="font-size:12.5px;color:var(--text-secondary)">${isWin ? 'Windows 独立桌面版' : 'Android 原生客户端'} · 协议版本 airlink-v1</div>
         </div>
-        <span style="font-family:var(--font-mono);font-weight:650">v${escapeHtml(self.version || '1.5.0')}</span>
+        <span style="font-family:var(--font-mono);font-weight:650">v${escapeHtml(self.version || '1.6.0')}</span>
       </div>
       <div class="toggle-row" style="flex-wrap:wrap">
         <div style="min-width:0;flex:1 1 220px">
@@ -5092,6 +5292,444 @@ async function openUnifiedPreviewModal({
       box.textContent = `校验失败：${err.message}`;
     }
   });
+}
+
+// ---------------- Installed Apps Visual Picker Modal (Android Local Send + PC Remote Pull) ----------------
+
+async function openInstalledAppsModal({ mode = 'transfer', targetPeer = null, chatId = '' }) {
+  const isPull = mode === 'pull-receive' || mode === 'pull-chat';
+  const titleText =
+    mode === 'chat'
+      ? '选择已安装应用 · 发送到传输助手'
+      : mode === 'pull-chat'
+        ? `从「${targetPeer?.deviceName || '手机'}」提取应用到传输助手`
+        : mode === 'pull-receive'
+          ? `从「${targetPeer?.deviceName || '手机'}」提取已安装应用`
+          : `选择已安装应用 · 发送给「${targetPeer?.deviceName || '已配对设备'}」`;
+  const subtitleText = isPull
+    ? '支持原样无损提取单 APK 或 Split-APK（.apks）安装包，不压缩'
+    : '多选手机已安装应用直接无损发送，含真实应用图标与准确大小（Split-APK 自动打包为 .apks）';
+
+  const state = {
+    apps: [],
+    loading: true,
+    error: '',
+    includeSystem: false,
+    search: '',
+    sortBy: 'recent', // recent | size | name
+    selected: new Set(),
+    sending: false,
+  };
+
+  const getFiltered = () => {
+    let arr = state.apps.slice();
+    if (state.search.trim()) {
+      const q = state.search.trim().toLowerCase();
+      arr = arr.filter((a) => a.name.toLowerCase().includes(q) || a.packageName.toLowerCase().includes(q));
+    }
+    arr.sort((a, b) => {
+      if (state.sortBy === 'size') return (b.size || 0) - (a.size || 0);
+      if (state.sortBy === 'name') return a.name.localeCompare(b.name, 'zh-CN', { sensitivity: 'base' });
+      return (b.lastUpdateTime || 0) - (a.lastUpdateTime || 0);
+    });
+    return arr;
+  };
+
+  const iconUrlFor = (pkg) =>
+    isPull
+      ? `${targetPeer.baseUrl}/api/v1/apps/icon?pkg=${encodeURIComponent(pkg)}&token=${encodeURIComponent(targetPeer.token)}`
+      : `/api/v1/local/apps/icon?pkg=${encodeURIComponent(pkg)}`;
+
+  const renderModal = () => {
+    const list = getFiltered();
+    const selList = state.apps.filter((a) => state.selected.has(a.packageName));
+    const selBytes = selList.reduce((acc, a) => acc + (Number(a.size) || 0), 0);
+    const submitLabel = state.sending
+      ? '正在无损传输...'
+      : isPull
+        ? `提取所选 (${selList.length})`
+        : `无损发送 (${selList.length})`;
+
+    let gridHtml = '';
+    if (state.loading) {
+      gridHtml = `<div class="empty-state">正在读取已安装应用列表与图标...</div>`;
+    } else if (state.error) {
+      gridHtml = `<div class="empty-state" style="color:var(--danger)">${escapeHtml(state.error)}</div>`;
+    } else if (list.length === 0) {
+      gridHtml = `<div class="empty-state">${state.search ? '没有匹配的已安装应用' : '未读取到已安装应用（请确认手机端已更新至 v1.6.0）'}</div>`;
+    } else {
+      gridHtml = `
+        <div class="app-picker-grid">
+          ${list
+            .map((a) => {
+              const checked = state.selected.has(a.packageName);
+              return `
+              <div class="app-tile ${checked ? 'selected' : ''}" data-app-pkg="${escapeHtml(a.packageName)}" title="${escapeHtml(`${a.name} (${a.packageName}) ${a.versionName ? 'v' + a.versionName : ''}`)}">
+                <span class="app-tile-check">${checked ? '✓' : ''}</span>
+                <img class="app-tile-icon" src="${escapeHtml(iconUrlFor(a.packageName))}" loading="lazy" alt="" onerror="this.style.opacity='0.25'" />
+                <div class="app-tile-name">${escapeHtml(a.name)}</div>
+                <div class="app-tile-size">
+                  <span>${formatBytes(a.size)}</span>
+                  ${a.isSplit ? `<span class="app-split-tag">Split</span>` : ''}
+                </div>
+              </div>`;
+            })
+            .join('')}
+        </div>`;
+    }
+
+    openModal(
+      `
+      <div class="modal-head">
+        <div style="min-width:0">
+          <div class="card-title">${escapeHtml(titleText)}</div>
+          <div class="card-subtitle">${escapeHtml(subtitleText)}</div>
+        </div>
+        <button class="icon-btn" data-close-modal>✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="app-picker-controls">
+          <input id="appPickerSearch" class="input" placeholder="搜索应用名称或包名..." value="${escapeHtml(state.search)}" style="flex:1;min-width:150px;padding:6px 10px;font-size:13px" />
+          <select id="appPickerSort" class="select" style="width:auto;padding:6px 8px;font-size:12.5px">
+            <option value="recent" ${state.sortBy === 'recent' ? 'selected' : ''}>最近更新</option>
+            <option value="size" ${state.sortBy === 'size' ? 'selected' : ''}>体积最大</option>
+            <option value="name" ${state.sortBy === 'name' ? 'selected' : ''}>按名称</option>
+          </select>
+          <button class="btn ${state.includeSystem ? 'btn-accent' : 'btn-secondary'} btn-sm" id="appPickerToggleSys">${state.includeSystem ? '含系统应用' : '仅用户应用'} (${state.apps.length})</button>
+          <button class="btn btn-secondary btn-sm" id="appPickerSelAll">全选</button>
+          <button class="btn btn-secondary btn-sm" id="appPickerInvSel">反选</button>
+          ${selList.length > 0 ? `<button class="btn btn-secondary btn-sm" id="appPickerClearSel">清空</button>` : ''}
+        </div>
+        ${gridHtml}
+      </div>
+      <div class="modal-foot" style="justify-content:space-between;flex-wrap:wrap">
+        <div style="font-size:12.5px;color:var(--text-secondary)">
+          ${selList.length > 0 ? `已选 <strong>${selList.length}</strong> 个应用 · 共 <strong>${formatBytes(selBytes)}</strong>` : '点击应用图标即可多选'}
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-secondary btn-sm" data-close-modal ${state.sending ? 'disabled' : ''}>取消</button>
+          <button class="btn btn-primary btn-sm" id="appPickerSendBtn" ${selList.length === 0 || state.sending ? 'disabled' : ''}>${escapeHtml(submitLabel)}</button>
+        </div>
+      </div>`,
+      true
+    );
+
+    const searchInp = document.getElementById('appPickerSearch');
+    searchInp?.addEventListener('input', (e) => {
+      state.search = e.target.value;
+      renderModal();
+      const again = document.getElementById('appPickerSearch');
+      if (again) {
+        again.focus();
+        again.setSelectionRange(again.value.length, again.value.length);
+      }
+    });
+
+    document.getElementById('appPickerSort')?.addEventListener('change', (e) => {
+      state.sortBy = e.target.value;
+      renderModal();
+    });
+    document.getElementById('appPickerToggleSys')?.addEventListener('click', () => {
+      state.includeSystem = !state.includeSystem;
+      fetchApps();
+    });
+    document.getElementById('appPickerSelAll')?.addEventListener('click', () => {
+      for (const a of list) state.selected.add(a.packageName);
+      renderModal();
+    });
+    document.getElementById('appPickerInvSel')?.addEventListener('click', () => {
+      for (const a of list) {
+        if (state.selected.has(a.packageName)) state.selected.delete(a.packageName);
+        else state.selected.add(a.packageName);
+      }
+      renderModal();
+    });
+    document.getElementById('appPickerClearSel')?.addEventListener('click', () => {
+      state.selected.clear();
+      renderModal();
+    });
+
+    document.querySelectorAll('[data-app-pkg]').forEach((tile) => {
+      tile.addEventListener('click', () => {
+        if (state.sending) return;
+        const pkg = tile.dataset.appPkg;
+        if (state.selected.has(pkg)) state.selected.delete(pkg);
+        else state.selected.add(pkg);
+        renderModal();
+      });
+    });
+
+    document.getElementById('appPickerSendBtn')?.addEventListener('click', async () => {
+      const pkgs = [...state.selected];
+      if (pkgs.length === 0 || state.sending) return;
+      state.sending = true;
+      renderModal();
+      showToast(`正在无损处理并传输 ${pkgs.length} 个应用，请稍候...`, 'info');
+      try {
+        if (mode === 'transfer') {
+          const res = await apiJson('/api/v1/local/apps/send-to-peer', {
+            method: 'POST',
+            body: JSON.stringify({
+              packages: pkgs,
+              targetHost: targetPeer.host,
+              targetPort: targetPeer.port,
+              targetToken: targetPeer.token,
+              targetDeviceId: targetPeer.deviceId,
+              targetName: targetPeer.deviceName,
+            }),
+          });
+          closeModal();
+          await loadLocalState();
+          const failN = (res.failed || []).length;
+          showToast(
+            failN > 0
+              ? `已发送 ${res.sentCount} 个应用到「${targetPeer.deviceName}」，${failN} 个失败`
+              : `已无损发送 ${res.sentCount} 个应用到「${targetPeer.deviceName}」`,
+            failN > 0 ? 'info' : 'success'
+          );
+        } else if (mode === 'chat') {
+          const res = await apiJson('/api/v1/local/apps/send-to-chat', {
+            method: 'POST',
+            body: JSON.stringify({
+              chatId,
+              packages: pkgs,
+              targetPeer: buildChatPeerPayload(targetPeer),
+            }),
+          });
+          closeModal();
+          await loadChatDialogs(true, true);
+          scrollChatToBottom();
+          showToast(
+            targetPeer && res.syncedCount > 0
+              ? `已发送 ${res.sentCount} 个应用到对话并同步至「${targetPeer.deviceName}」`
+              : `已导出并保存 ${res.sentCount} 个应用到对话文件夹`,
+            'success'
+          );
+        } else {
+          const res = await apiJson('/api/v1/local/apps/pull-from-peer', {
+            method: 'POST',
+            body: JSON.stringify({
+              packages: pkgs,
+              sourceHost: targetPeer.host,
+              sourcePort: targetPeer.port,
+              sourceToken: targetPeer.token,
+              sourceDeviceId: targetPeer.deviceId,
+              sourceName: targetPeer.deviceName,
+              mode: mode === 'pull-chat' ? 'chat' : 'receive',
+              chatId,
+            }),
+          });
+          closeModal();
+          if (mode === 'pull-chat') {
+            await loadChatDialogs(true, true);
+            scrollChatToBottom();
+            showToast(`已从「${targetPeer.deviceName}」无损提取 ${res.receivedCount} 个应用到当前对话`, 'success');
+          } else {
+            await loadLocalState();
+            showToast(`已从「${targetPeer.deviceName}」无损提取 ${res.receivedCount} 个应用到本机接收目录`, 'success');
+          }
+        }
+      } catch (err) {
+        state.sending = false;
+        if (err.status === 401 && targetPeer) {
+          await invalidateDeadPeerToken(targetPeer);
+          closeModal();
+          showToast(`与「${targetPeer.deviceName}」配对凭证已失效，请重新配对`, 'error');
+        } else {
+          renderModal();
+          showToast(err.message, 'error');
+        }
+      }
+    });
+  };
+
+  const fetchApps = async () => {
+    state.loading = true;
+    state.error = '';
+    renderModal();
+    try {
+      const qs = state.includeSystem ? '?includeSystem=1' : '';
+      const data = isPull
+        ? await apiJson(`${targetPeer.baseUrl}/api/v1/apps/list${qs}`, {
+            headers: { Authorization: `Bearer ${targetPeer.token}` },
+          })
+        : await apiJson(`/api/v1/local/apps/list${qs}`);
+      state.apps = data.apps || [];
+      state.loading = false;
+      renderModal();
+    } catch (err) {
+      state.loading = false;
+      if (err.status === 401 && targetPeer) {
+        await invalidateDeadPeerToken(targetPeer);
+        closeModal();
+        showToast(`与「${targetPeer.deviceName}」配对凭证已失效，请重新配对`, 'error');
+        return;
+      }
+      state.error = err.message;
+      renderModal();
+    }
+  };
+
+  fetchApps();
+}
+
+// ---------------- Android System Share Sheet Quick Dispatch Modal ----------------
+
+let activeShareBatchId = '';
+
+async function checkAndOpenPendingShareModal() {
+  if (!appState.isLocalHost) return;
+  try {
+    const res = await apiJson('/api/v1/local/share/pending');
+    const pending = res.pending;
+    if (!pending || (!pending.text && !(pending.files || []).length)) return;
+    if (pending.batchId === activeShareBatchId && document.getElementById('shareDispatchModalFlag')) return;
+    activeShareBatchId = pending.batchId;
+    await openPendingShareModal(pending);
+  } catch {
+    // ignore
+  }
+}
+
+async function openPendingShareModal(pending) {
+  let dialogs = appState.chat.dialogs || [];
+  if (dialogs.length === 0) {
+    try {
+      const ch = await apiJson('/api/v1/local/chats');
+      dialogs = ch.dialogs || [];
+      appState.chat.dialogs = dialogs;
+    } catch {
+      dialogs = [];
+    }
+  }
+  const pairedPeers = getPairedPushTargets();
+  const files = pending.files || [];
+  const totalBytes = files.reduce((a, f) => a + (Number(f.size) || 0), 0);
+  let dispatchMode = pairedPeers.length > 0 ? 'peer' : 'chat';
+  let chosenPeerId = (pairedPeers.find((p) => p.online) || pairedPeers[0])?.deviceId || '';
+  let chosenChatId = dialogs[0]?.id || 'default';
+  let sending = false;
+
+  const renderShareModal = () => {
+    openModal(
+      `
+      <div class="modal-head" id="shareDispatchModalFlag">
+        <div>
+          <div class="card-title">快捷分享到轻传 AirLink</div>
+          <div class="card-subtitle">已收到来自系统分享的 ${files.length > 0 ? `${files.length} 个文件（共 ${formatBytes(totalBytes)}）` : ''}${files.length > 0 && pending.text ? ' 与 ' : ''}${pending.text ? '1 段文字' : ''}</div>
+        </div>
+        <button class="icon-btn" id="btnCloseShareModal">✕</button>
+      </div>
+      <div class="modal-body">
+        ${pending.text ? `<div class="info-box" style="margin-bottom:8px;font-size:13px;white-space:pre-wrap;max-height:90px;overflow:auto">${escapeHtml(pending.text)}</div>` : ''}
+        ${files.length > 0
+          ? `<div class="share-file-list">
+              ${files
+                .map(
+                  (f) => `
+                  <div class="share-file-row">
+                    <div class="chat-ext-badge" style="width:36px;height:36px">${escapeHtml(getChatExtLabel(f.name))}</div>
+                    <div style="min-width:0;flex:1">
+                      <div style="font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.name)}</div>
+                      <div style="font-size:11.5px;color:var(--text-muted)">${formatBytes(f.size)}</div>
+                    </div>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : ''}
+
+        <div style="margin-top:12px">
+          <div class="seg-pills" style="margin-bottom:10px">
+            <button class="seg-pill ${dispatchMode === 'peer' ? 'active' : ''}" data-share-mode="peer" type="button">直接发送给设备</button>
+            <button class="seg-pill ${dispatchMode === 'chat' ? 'active' : ''}" data-share-mode="chat" type="button">发送到传输助手对话</button>
+          </div>
+          ${dispatchMode === 'peer'
+            ? pairedPeers.length === 0
+              ? `<div class="empty-state" style="padding:14px">暂无已配对设备，可切换到「发送到传输助手对话」先保存到本机，或前往配对设备</div>`
+              : `<select id="sharePeerSelect" class="select">
+                  ${pairedPeers
+                    .map(
+                      (p) => `<option value="${escapeHtml(p.deviceId)}" ${chosenPeerId === p.deviceId ? 'selected' : ''}>${escapeHtml(p.deviceName)} (${escapeHtml(p.host)} · ${p.online ? '在线' : '离线'})</option>`
+                    )
+                    .join('')}
+                </select>`
+            : `<div style="display:flex;flex-direction:column;gap:8px">
+                <select id="shareChatSelect" class="select">
+                  ${dialogs.map((d) => `<option value="${escapeHtml(d.id)}" ${chosenChatId === d.id ? 'selected' : ''}>对话框：${escapeHtml(d.name)}</option>`).join('')}
+                </select>
+                ${pairedPeers.length > 0
+                  ? `<select id="shareChatSyncPeer" class="select">
+                      <option value="">仅保存至本机对话文件夹</option>
+                      ${pairedPeers
+                        .map((p) => `<option value="${escapeHtml(p.deviceId)}" ${chosenPeerId === p.deviceId ? 'selected' : ''}>同时实时同步给：${escapeHtml(p.deviceName)}${p.online ? ' (在线)' : ' (离线)'}</option>`)
+                        .join('')}
+                    </select>`
+                  : ''}
+              </div>`}
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary btn-sm" id="btnCancelShare" ${sending ? 'disabled' : ''}>取消分享</button>
+        <button class="btn btn-primary btn-sm" id="btnDispatchShare" ${sending || (dispatchMode === 'peer' && pairedPeers.length === 0) ? 'disabled' : ''}>
+          ${sending ? '正在无损发送...' : dispatchMode === 'peer' ? '立即无损发送' : '发送到对话框'}
+        </button>
+      </div>`,
+      true
+    );
+
+    const dismiss = async () => {
+      activeShareBatchId = '';
+      await apiJson('/api/v1/local/share/clear', { method: 'POST' }).catch(() => {});
+      closeModal();
+    };
+    document.getElementById('btnCloseShareModal')?.addEventListener('click', dismiss);
+    document.getElementById('btnCancelShare')?.addEventListener('click', dismiss);
+    document.querySelectorAll('[data-share-mode]').forEach((b) => {
+      b.addEventListener('click', () => {
+        dispatchMode = b.dataset.shareMode;
+        renderShareModal();
+      });
+    });
+    document.getElementById('sharePeerSelect')?.addEventListener('change', (e) => { chosenPeerId = e.target.value; });
+    document.getElementById('shareChatSelect')?.addEventListener('change', (e) => { chosenChatId = e.target.value; });
+    document.getElementById('shareChatSyncPeer')?.addEventListener('change', (e) => { chosenPeerId = e.target.value; });
+
+    document.getElementById('btnDispatchShare')?.addEventListener('click', async () => {
+      if (sending) return;
+      const chosenPeer = pairedPeers.find((p) => p.deviceId === chosenPeerId) || null;
+      if (dispatchMode === 'peer' && !chosenPeer) return showToast('请先选择一台已配对设备', 'error');
+      sending = true;
+      renderShareModal();
+      try {
+        const res = await apiJson('/api/v1/local/share/dispatch', {
+          method: 'POST',
+          body: JSON.stringify({
+            mode: dispatchMode,
+            chatId: chosenChatId,
+            targetPeer: buildChatPeerPayload(chosenPeer),
+          }),
+        });
+        activeShareBatchId = '';
+        closeModal();
+        if (dispatchMode === 'chat') {
+          appState.chat.activeChatId = chosenChatId;
+          appState.chat.mobileShowThread = true;
+          switchTab('chat');
+          showToast(`已将 ${res.sentCount} 项分享内容发送至传输助手`, 'success');
+        } else {
+          await loadLocalState();
+          showToast(`已无损发送 ${res.sentCount} 项分享内容至「${chosenPeer.deviceName}」`, 'success');
+        }
+      } catch (err) {
+        sending = false;
+        renderShareModal();
+        showToast(err.message, 'error');
+      }
+    });
+  };
+
+  renderShareModal();
 }
 
 bootstrap();

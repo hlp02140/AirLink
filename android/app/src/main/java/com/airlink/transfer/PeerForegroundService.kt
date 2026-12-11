@@ -40,6 +40,9 @@ class PeerForegroundService : Service() {
             onRequestStoragePerm = { MainActivity.openAllFilesPermissionSettings(applicationContext) }
         )
         serverRef = httpServer
+        ShareInboxStore.onBatchUpdated = { batch ->
+            serverRef?.emitEvent("share_received", ShareInboxStore.toJson(batch))
+        }
         activePort = httpServer!!.start()
         discovery.start()
         isRunning = true
@@ -54,6 +57,7 @@ class PeerForegroundService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        ShareInboxStore.onBatchUpdated = null
         discovery.stop()
         httpServer?.stop()
         super.onDestroy()

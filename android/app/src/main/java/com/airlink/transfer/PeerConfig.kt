@@ -57,7 +57,7 @@ data class PendingPairRequest(
 class PeerConfig(private val context: Context) {
     companion object {
         const val PROTOCOL_VERSION = "airlink-v1"
-        const val APP_VERSION = "1.5.0"
+        const val APP_VERSION = "1.6.0"
         const val REPO_URL = "https://github.com/hlp02140/AirLink"
         const val DEFAULT_HTTP_PORT = 52384
         const val DISCOVERY_UDP_PORT = 52385
@@ -211,7 +211,7 @@ class PeerConfig(private val context: Context) {
 
                 obj.optJSONArray("transfers")?.let { arr ->
                     transfers.clear()
-                    for (i in 0 until minOf(arr.length(), 100)) {
+                    for (i in 0 until minOf(arr.length(), 200)) {
                         transfers.add(arr.getJSONObject(i))
                     }
                 }
@@ -300,7 +300,7 @@ class PeerConfig(private val context: Context) {
             put("trustedPeers", peersObj)
 
             val trArr = JSONArray()
-            for (t in transfers.take(100)) trArr.put(t)
+            for (t in transfers.take(200)) trArr.put(t)
             put("transfers", trArr)
         }
         val tmp = File(configFile.parentFile, "airlink_config.json.tmp")
@@ -475,8 +475,35 @@ class PeerConfig(private val context: Context) {
         if (!entry.has("id")) entry.put("id", UUID.randomUUID().toString())
         if (!entry.has("timestamp")) entry.put("timestamp", System.currentTimeMillis())
         transfers.add(0, entry)
-        while (transfers.size > 100) transfers.removeAt(transfers.lastIndex)
+        while (transfers.size > 200) transfers.removeAt(transfers.lastIndex)
         save()
         return entry
+    }
+
+    @Synchronized
+    fun deleteTransfers(ids: List<String>, deleteLocalFiles: Boolean = false): Pair<Int, Int> {
+        val idSet = ids.filter { it.isNotBlank() }.toSet()
+        if (idSet.isEmpty()) return 0 to 0
+        var deletedCount = 0
+        var deletedFilesCount = 0
+        val it = transfers.iterator()
+        while (it.hasNext()) {
+            val rec = it.next()
+            if (rec.optString("id") in idSet) {
+                it.remove()
+                deletedCount++
+                if (deleteLocalFiles && rec.optString("direction") == "received") {
+                    val savedPath = rec.optString("savedPath", "")
+                    if (savedPath.isNotBlank()) {
+                        try {
+                            val f = File(savedPath)
+                            if (f.exists() && f.isFile && f.delete()) deletedFilesCount++
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
+        if (deletedCount > 0) save()
+        return deletedCount to deletedFilesCount
     }
 }

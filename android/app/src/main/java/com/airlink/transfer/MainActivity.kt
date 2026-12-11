@@ -315,6 +315,8 @@ class MainActivity : AppCompatActivity() {
             webView.loadUrl("http://127.0.0.1:${PeerForegroundService.activePort}/")
         }, 250)
 
+        handleIncomingShareIntent(intent)
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (customFullscreenView != null) {
@@ -334,6 +336,30 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        val act = intent?.action ?: return
+        if (act != Intent.ACTION_SEND && act != Intent.ACTION_SEND_MULTIPLE) return
+        Toast.makeText(this, "正在准备分享内容到轻传 AirLink...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val batch = ShareInboxStore.ingestShareIntent(applicationContext, intent)
+            if (batch != null) {
+                runOnUiThread {
+                    if (::webView.isInitialized) {
+                        webView.postDelayed({
+                            webView.evaluateJavascript("window.__airlinkOnShareReceived && window.__airlinkOnShareReceived()", null)
+                        }, 350)
+                    }
+                }
+            }
+        }.start()
     }
 
     override fun onResume() {

@@ -561,6 +561,58 @@ async function runTests() {
     assert.ok(['empty', 'text', 'files', 'image', 'audio'].includes(clipData.kind));
     console.log('  [PASS] 传输助手独立文件夹、文字/文件跨端无损同步、重命名、批量彻底删除与剪贴板接口全部通过');
 
+    console.log('=== 8. v1.6.0 传输记录逐条删除、批量选择性删除与应用/分享兼容接口测试 ===');
+    // Peer B currently has multiple received records (无损原图.raw, 无损原图 (1).raw, 2026届测试文档.txt, etc.)
+    const stB0 = await (await fetch(`${peerB.localUrl}/api/v1/local/state`)).json();
+    const recvB = stB0.transfers.filter((t) => t.direction === 'received');
+    assert.ok(recvB.length >= 3, 'Peer B should have at least 3 received transfer records');
+
+    // 8.1 Delete a single transfer record WITHOUT deleting local file
+    const firstRec = recvB[0];
+    assert.ok(firstRec.savedPath && fs.existsSync(firstRec.savedPath));
+    const singleDel = await (
+      await fetch(`${peerB.localUrl}/api/v1/local/transfer/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [firstRec.id], deleteLocalFiles: false }),
+      })
+    ).json();
+    assert.equal(singleDel.ok, true);
+    assert.equal(singleDel.deletedCount, 1);
+    assert.equal(singleDel.deletedFilesCount, 0);
+    assert.ok(fs.existsSync(firstRec.savedPath), 'Local file must remain when deleteLocalFiles is false');
+
+    // 8.2 Batch selective delete 2 records WITH deleteLocalFiles: true while preserving remaining records
+    const batchTargets = [recvB[1], recvB[2]];
+    const untouchedRec = recvB[3] || null;
+    const batchDel = await (
+      await fetch(`${peerB.localUrl}/api/v1/local/transfer/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: batchTargets.map((r) => r.id), deleteLocalFiles: true }),
+      })
+    ).json();
+    assert.equal(batchDel.ok, true);
+    assert.equal(batchDel.deletedCount, 2);
+    assert.equal(batchDel.deletedFilesCount, 2);
+    assert.ok(!fs.existsSync(batchTargets[0].savedPath), 'Selected local file 1 must be deleted');
+    assert.ok(!fs.existsSync(batchTargets[1].savedPath), 'Selected local file 2 must be deleted');
+
+    const stB1 = await (await fetch(`${peerB.localUrl}/api/v1/local/state`)).json();
+    assert.equal(stB1.transfers.some((t) => t.id === firstRec.id || t.id === batchTargets[0].id || t.id === batchTargets[1].id), false);
+    if (untouchedRec) {
+      assert.equal(stB1.transfers.some((t) => t.id === untouchedRec.id), true, 'Unselected transfer records must remain');
+    }
+
+    // 8.3 Windows local apps/list & share/pending compatibility endpoints return clean 200 JSON
+    const winAppsRes = await (await fetch(`${peerA.localUrl}/api/v1/local/apps/list`)).json();
+    assert.equal(winAppsRes.ok, true);
+    assert.equal(winAppsRes.supported, false);
+    const winShareRes = await (await fetch(`${peerA.localUrl}/api/v1/local/share/pending`)).json();
+    assert.equal(winShareRes.ok, true);
+    assert.equal(winShareRes.pending, null);
+    console.log('  [PASS] 传输记录逐条删除、批量选择性删记录/删文件与应用/分享接口全部通过');
+
     // Verify mutual hard-delete unpair endpoint wipes credentials on target peer
     const unpairPeerRes = await fetch(`${peerB.localUrl}/api/v1/pair/unpair`, {
       method: 'POST',
@@ -590,7 +642,7 @@ async function runTests() {
     assert.equal(afterRevoke.status, 401, 'Revoked token must immediately fail');
     console.log('  [PASS] WebDAV Class-2、离线文档预览、缩略图封面与令牌实时撤销全部通过');
 
-    console.log('\n全部端到端测试通过 (7/7) ✓');
+    console.log('\n全部端到端测试通过 (8/8) ✓');
   } finally {
     await peerA.close();
     await peerB.close();

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const PROTOCOL_VERSION = 'airlink-v1';
-export const APP_VERSION = '1.5.0';
+export const APP_VERSION = '1.6.0';
 export const REPO_URL = 'https://github.com/hlp02140/AirLink';
 export const DEFAULT_HTTP_PORT = 52384;
 export const DISCOVERY_UDP_PORT = 52385;
@@ -174,8 +174,8 @@ export class PeerConfigStore {
       trustedPeers: saved.trustedPeers && typeof saved.trustedPeers === 'object'
         ? dedupeRecordMapByIdentity(saved.trustedPeers, 'updatedAt')
         : {},
-      // Recent transfers (max 120)
-      transfers: Array.isArray(saved.transfers) ? saved.transfers.slice(0, 120) : [],
+      // Recent transfers (max 200)
+      transfers: Array.isArray(saved.transfers) ? saved.transfers.slice(0, 200) : [],
     };
 
     // Ensure receiveDir root always stays synced
@@ -468,11 +468,39 @@ export class PeerConfigStore {
       timestamp: Date.now(),
     };
     this.state.transfers.unshift(item);
-    if (this.state.transfers.length > 120) {
-      this.state.transfers.length = 120;
+    if (this.state.transfers.length > 200) {
+      this.state.transfers.length = 200;
     }
     this.save();
     return item;
+  }
+
+  deleteTransfers(ids = [], deleteLocalFiles = false) {
+    const idSet = new Set((Array.isArray(ids) ? ids : []).filter(Boolean));
+    if (idSet.size === 0) return { deletedCount: 0, deletedFilesCount: 0 };
+    let deletedCount = 0;
+    let deletedFilesCount = 0;
+    const kept = [];
+    for (const rec of this.state.transfers) {
+      if (idSet.has(rec.id)) {
+        deletedCount++;
+        if (deleteLocalFiles && rec.direction === 'received' && rec.savedPath) {
+          try {
+            if (fs.existsSync(rec.savedPath) && fs.statSync(rec.savedPath).isFile()) {
+              fs.rmSync(rec.savedPath, { force: true });
+              deletedFilesCount++;
+            }
+          } catch {
+            // ignore locked or already deleted file
+          }
+        }
+      } else {
+        kept.push(rec);
+      }
+    }
+    this.state.transfers = kept;
+    if (deletedCount > 0) this.save();
+    return { deletedCount, deletedFilesCount };
   }
 
   clearTransfers() {

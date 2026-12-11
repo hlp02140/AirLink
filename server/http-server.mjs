@@ -959,6 +959,16 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
           return;
         }
 
+        if (pathname === '/api/v1/local/transfer/delete' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const ids = Array.isArray(body.ids) ? body.ids : body.id ? [body.id] : [];
+          if (ids.length === 0) throw new HttpError(400, '请选择至少一条要删除的传输记录');
+          const result = configStore.deleteTransfers(ids, Boolean(body.deleteLocalFiles));
+          emitEvent('state_changed', { reason: 'transfers_deleted', deletedCount: result.deletedCount });
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+
         if (pathname === '/api/v1/local/transfer/file' && (method === 'GET' || method === 'HEAD')) {
           const id = url.searchParams.get('id') || '';
           const rec = configStore.state.transfers.find((t) => t.id === id);
@@ -1552,6 +1562,113 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
             syncErrors,
             authExpired,
           });
+          return;
+        }
+
+        // Installed apps & share inbox (Android-native features + PC remote pull from Android peer)
+        if (pathname === '/api/v1/local/apps/list' && method === 'GET') {
+          sendJson(res, 200, { ok: true, supported: false, apps: [] });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/share/pending' && method === 'GET') {
+          sendJson(res, 200, { ok: true, pending: null });
+          return;
+        }
+
+        if (pathname === '/api/v1/local/apps/pull-from-peer' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const pkgs = Array.isArray(body.packages) ? body.packages.filter(Boolean) : [];
+          if (pkgs.length === 0) throw new HttpError(400, '请选择至少一个手机应用');
+          if (!body.sourceHost || !body.sourceToken) throw new HttpError(400, '缺少目标手机信息');
+          const mode = body.mode === 'chat' ? 'chat' : 'receive';
+          const chatDialog = mode === 'chat' ? chatStore.findDialog(body.chatId) : null;
+          if (mode === 'chat' && !chatDialog) throw new HttpError(404, '未找到目标对话框');
+
+          const destDir = mode === 'chat' ? chatDialog.folderPath : configStore.state.receiveDir;
+          fs.mkdirSync(destDir, { recursive: true });
+
+          let receivedCount = 0;
+          const failed = [];
+          for (const pkg of pkgs) {
+            try {
+              const resFile = await new Promise((resolve, reject) => {
+                const qs = new URLSearchParams({ pkg });
+                const r = http.get(
+                  {
+                    host: body.sourceHost,
+                    port: Number(body.sourcePort) || 52384,
+                    path: `/api/v1/apps/download?${qs.toString()}`,
+                    agent: false,
+                    headers: { Authorization: `Bearer ${body.sourceToken}`, Connection: 'close' },
+                  },
+                  async (resp) => {
+                    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+                      resp.resume();
+                      const err = new Error(`提取失败 (${resp.statusCode})`);
+                      err.status = resp.statusCode;
+                      reject(err);
+                      return;
+                    }
+                    try {
+                      let fileName = '';
+                      const hdrName = resp.headers['x-file-name'];
+                      if (hdrName) {
+                        try { fileName = decodeURIComponent(String(hdrName)); } catch { fileName = String(hdrName); }
+                      }
+                      if (!fileName) fileName = `${pkg}.apk`;
+                      const saved = await streamUploadToPath(resp, destDir, path.basename(fileName), { overwrite: false });
+                      resolve(saved);
+                    } catch (err) {
+                      reject(err);
+                    }
+                  }
+                );
+                r.on('error', reject);
+              });
+
+              if (mode === 'chat') {
+                chatStore.appendMessage(chatDialog.id, {
+                  kind: 'file',
+                  direction: 'received',
+                  senderDeviceId: body.sourceDeviceId || '',
+                  senderName: body.sourceName || body.sourceHost,
+                  peerDeviceId: body.sourceDeviceId || '',
+                  peerName: body.sourceName || body.sourceHost,
+                  synced: true,
+                  fileName: resFile.name,
+                  size: resFile.size,
+                  mime: guessMime(resFile.name),
+                  sha256: resFile.sha256,
+                  verified: true,
+                });
+              } else {
+                const record = configStore.recordTransfer({
+                  direction: 'received',
+                  fileName: resFile.name,
+                  relPath: resFile.path,
+                  savedPath: resFile.fullPath,
+                  rootId: 'receive',
+                  mime: guessMime(resFile.name),
+                  size: resFile.size,
+                  sha256: resFile.sha256,
+                  verified: true,
+                  peerDeviceId: body.sourceDeviceId || '',
+                  peerName: body.sourceName || body.sourceHost,
+                  durationMs: resFile.durationMs,
+                });
+                emitEvent('transfer_received', record);
+              }
+              receivedCount++;
+            } catch (err) {
+              if (err.status === 401) throw new HttpError(401, '与目标手机的配对凭证已失效，请重新配对');
+              failed.push({ pkg, error: err.message });
+            }
+          }
+          if (mode === 'chat') {
+            emitEvent('chat_updated', { reason: 'apps_pulled', chatId: chatDialog.id, count: receivedCount });
+          }
+          sendJson(res, 200, { ok: true, receivedCount, failed });
           return;
         }
 
