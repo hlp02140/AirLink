@@ -613,6 +613,84 @@ async function runTests() {
     assert.equal(winShareRes.pending, null);
     console.log('  [PASS] 传输记录逐条删除、批量选择性删记录/删文件与应用/分享接口全部通过');
 
+    console.log('=== 9. v1.7.0 重复文件精准记录与传输记录双端同步删除开关测试 ===');
+    // Save Peer B in Peer A's trustedPeers so Peer A's sync-delete knows how to reach Peer B
+    await fetch(`${peerA.localUrl}/api/v1/local/trusted/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: peerB.configStore.state.deviceId,
+        deviceName: '模拟设备-B',
+        platform: 'windows',
+        host: '127.0.0.1',
+        port: portB,
+        token: tokenForB,
+      }),
+    });
+
+    // Push the exact same local file TWICE -> Peer B deduplicates second copy to 重复文件测试 (1).txt
+    const dupSrcPath = path.join(peerA.configStore.state.receiveDir, '重复文件测试.txt');
+    fs.writeFileSync(dupSrcPath, 'same-file-sent-twice-content', 'utf8');
+    const pushBody = JSON.stringify({
+      rootId: 'receive',
+      paths: ['重复文件测试.txt'],
+      targetHost: '127.0.0.1',
+      targetPort: portB,
+      targetToken: tokenForB,
+      targetDeviceId: peerB.configStore.state.deviceId,
+      targetName: '模拟设备-B',
+    });
+    const dupPush1 = await (await fetch(`${peerA.localUrl}/api/v1/local/push-to-peer`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: pushBody })).json();
+    const dupPush2 = await (await fetch(`${peerA.localUrl}/api/v1/local/push-to-peer`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: pushBody })).json();
+    assert.equal(dupPush1.sentCount, 1);
+    assert.equal(dupPush2.sentCount, 1);
+
+    const stA9 = await (await fetch(`${peerA.localUrl}/api/v1/local/state`)).json();
+    const sentDup1 = stA9.transfers.find((t) => t.direction === 'sent' && t.fileName === '重复文件测试.txt');
+    const sentDup2 = stA9.transfers.find((t) => t.direction === 'sent' && t.fileName === '重复文件测试 (1).txt');
+    assert.ok(sentDup1 && sentDup1.syncKey, 'First duplicate sent record must carry syncKey');
+    assert.ok(sentDup2 && sentDup2.syncKey && sentDup2.relPath === '重复文件测试 (1).txt', 'Second duplicate sent record must store deduplicated filename & relPath');
+
+    // 9.1 With syncDeleteTransfers=false (default), deleting sentDup1 on Peer A must NOT delete it on Peer B
+    assert.equal(stA9.self.syncDeleteTransfers, false);
+    const delLocalOnly = await (
+      await fetch(`${peerA.localUrl}/api/v1/local/transfer/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [sentDup1.id], deleteLocalFiles: false, syncToPeers: false }),
+      })
+    ).json();
+    assert.equal(delLocalOnly.deletedCount, 1);
+    assert.equal(delLocalOnly.syncedPeers, 0);
+    const stB9a = await (await fetch(`${peerB.localUrl}/api/v1/local/state`)).json();
+    assert.ok(stB9a.transfers.some((t) => t.syncKey === sentDup1.syncKey), 'Peer B record must stay intact when sync delete is OFF');
+
+    // 9.2 Enable syncDeleteTransfers=true via settings, then delete sentDup2 on Peer A -> Peer B matching record auto-deleted, file preserved!
+    const setSyncRes = await (
+      await fetch(`${peerA.localUrl}/api/v1/local/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ syncDeleteTransfers: true }),
+      })
+    ).json();
+    assert.equal(setSyncRes.self.syncDeleteTransfers, true);
+
+    const delSynced = await (
+      await fetch(`${peerA.localUrl}/api/v1/local/transfer/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [sentDup2.id], deleteLocalFiles: false }),
+      })
+    ).json();
+    assert.equal(delSynced.deletedCount, 1);
+    assert.equal(delSynced.syncedPeers, 1, 'Deleting with syncDeleteTransfers=true must notify Peer B');
+
+    const stB9b = await (await fetch(`${peerB.localUrl}/api/v1/local/state`)).json();
+    assert.equal(stB9b.transfers.some((t) => t.syncKey === sentDup2.syncKey), false, 'Peer B matching duplicate record must be sync-deleted');
+    assert.equal(stB9b.transfers.some((t) => t.syncKey === sentDup1.syncKey), true, 'Peer B other duplicate record must NOT be deleted');
+    assert.ok(fs.existsSync(path.join(peerB.configStore.state.receiveDir, '重复文件测试 (1).txt')), 'Sync-delete must NEVER delete remote device disk file');
+    console.log('  [PASS] 重复文件精准记录与传输记录双端同步删除（开/关）全部通过');
+
     // Verify mutual hard-delete unpair endpoint wipes credentials on target peer
     const unpairPeerRes = await fetch(`${peerB.localUrl}/api/v1/pair/unpair`, {
       method: 'POST',
@@ -642,7 +720,7 @@ async function runTests() {
     assert.equal(afterRevoke.status, 401, 'Revoked token must immediately fail');
     console.log('  [PASS] WebDAV Class-2、离线文档预览、缩略图封面与令牌实时撤销全部通过');
 
-    console.log('\n全部端到端测试通过 (8/8) ✓');
+    console.log('\n全部端到端测试通过 (9/9) ✓');
   } finally {
     await peerA.close();
     await peerB.close();

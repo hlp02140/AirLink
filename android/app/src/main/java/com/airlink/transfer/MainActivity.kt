@@ -31,15 +31,49 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
+import java.lang.ref.WeakReference
 
 class MainActivity : AppCompatActivity() {
     companion object {
+        private const val REQ_GET_INSTALLED_APPS = 1002
+        private var currentActivityRef: WeakReference<MainActivity>? = null
+
+        fun openAppDetailsSettings(context: Context) {
+            try {
+                val intent = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+            } catch (_: Exception) {}
+        }
+
+        fun requestInstalledAppsPermission(context: Context): Boolean {
+            val act = currentActivityRef?.get()
+            if (act != null && !act.isFinishing && !act.isDestroyed) {
+                Handler(Looper.getMainLooper()).post {
+                    try {
+                        ActivityCompat.requestPermissions(
+                            act,
+                            arrayOf("com.android.permission.GET_INSTALLED_APPS"),
+                            REQ_GET_INSTALLED_APPS
+                        )
+                    } catch (_: Exception) {
+                        openAppDetailsSettings(context)
+                    }
+                }
+                return true
+            }
+            openAppDetailsSettings(context)
+            return false
+        }
         fun openHotspotSettings(context: Context) {
             val intents = listOf(
                 Intent().apply {
@@ -218,6 +252,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        currentActivityRef = WeakReference(this)
 
         startPeerService()
         ensurePermissions()
@@ -364,10 +399,25 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        currentActivityRef = WeakReference(this)
         if (::webView.isInitialized) {
             webView.post {
                 webView.evaluateJavascript("window.__airlinkOnResume && window.__airlinkOnResume()", null)
             }
+        }
+    }
+
+    override fun onDestroy() {
+        if (currentActivityRef?.get() === this) currentActivityRef = null
+        super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_GET_INSTALLED_APPS && ::webView.isInitialized) {
+            webView.postDelayed({
+                webView.evaluateJavascript("window.__airlinkOnAppListPermResult && window.__airlinkOnAppListPermResult()", null)
+            }, 250)
         }
     }
 

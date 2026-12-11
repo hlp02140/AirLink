@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const PROTOCOL_VERSION = 'airlink-v1';
-export const APP_VERSION = '1.6.0';
+export const APP_VERSION = '1.7.0';
 export const REPO_URL = 'https://github.com/hlp02140/AirLink';
 export const DEFAULT_HTTP_PORT = 52384;
 export const DISCOVERY_UDP_PORT = 52385;
@@ -158,6 +158,7 @@ export class PeerConfigStore {
       deviceName: options.deviceName || saved.deviceName || os.hostname() || 'Windows PC',
       platform: process.platform === 'win32' ? 'windows' : process.platform,
       allowWrite: typeof saved.allowWrite === 'boolean' ? saved.allowWrite : true,
+      syncDeleteTransfers: typeof saved.syncDeleteTransfers === 'boolean' ? saved.syncDeleteTransfers : false,
       mode: saved.mode === 'hotspot' ? 'hotspot' : 'lan',
       receiveDir,
       exposeAllDrives: typeof saved.exposeAllDrives === 'boolean' ? saved.exposeAllDrives : false,
@@ -453,6 +454,8 @@ export class PeerConfigStore {
   recordTransfer(entry) {
     const item = {
       id: entry.id || crypto.randomUUID(),
+      syncKey: entry.syncKey || '',
+      peerTransferId: entry.peerTransferId || '',
       direction: entry.direction || 'received', // 'sent' | 'received'
       fileName: entry.fileName || 'unknown',
       relPath: entry.relPath || '',
@@ -477,13 +480,15 @@ export class PeerConfigStore {
 
   deleteTransfers(ids = [], deleteLocalFiles = false) {
     const idSet = new Set((Array.isArray(ids) ? ids : []).filter(Boolean));
-    if (idSet.size === 0) return { deletedCount: 0, deletedFilesCount: 0 };
+    if (idSet.size === 0) return { deletedCount: 0, deletedFilesCount: 0, removedRecords: [] };
     let deletedCount = 0;
     let deletedFilesCount = 0;
+    const removedRecords = [];
     const kept = [];
     for (const rec of this.state.transfers) {
       if (idSet.has(rec.id)) {
         deletedCount++;
+        removedRecords.push(rec);
         if (deleteLocalFiles && rec.direction === 'received' && rec.savedPath) {
           try {
             if (fs.existsSync(rec.savedPath) && fs.statSync(rec.savedPath).isFile()) {
@@ -500,7 +505,43 @@ export class PeerConfigStore {
     }
     this.state.transfers = kept;
     if (deletedCount > 0) this.save();
-    return { deletedCount, deletedFilesCount };
+    return { deletedCount, deletedFilesCount, removedRecords };
+  }
+
+  deleteTransfersBySyncMatch(callerDeviceId, { clearAll = false, items = [] } = {}) {
+    let removed = 0;
+    const kept = [];
+    for (const rec of this.state.transfers) {
+      if (clearAll) {
+        if (callerDeviceId && rec.peerDeviceId === callerDeviceId) {
+          removed++;
+          continue;
+        }
+        kept.push(rec);
+        continue;
+      }
+      if (callerDeviceId && rec.peerDeviceId && rec.peerDeviceId !== callerDeviceId) {
+        kept.push(rec);
+        continue;
+      }
+      const matched = (items || []).some((q) => {
+        if (q.syncKey && rec.syncKey && q.syncKey === rec.syncKey) return true;
+        if (q.peerTransferId && rec.id === q.peerTransferId) return true;
+        if (q.transferId && rec.peerTransferId === q.transferId) return true;
+        if (!q.syncKey && q.sha256 && rec.sha256 === q.sha256 && q.fileName && rec.fileName === q.fileName && Number(rec.size) === Number(q.size)) {
+          return true;
+        }
+        return false;
+      });
+      if (matched) {
+        removed++;
+      } else {
+        kept.push(rec);
+      }
+    }
+    this.state.transfers = kept;
+    if (removed > 0) this.save();
+    return removed;
   }
 
   clearTransfers() {
@@ -514,6 +555,9 @@ export class PeerConfigStore {
     }
     if (typeof patch.allowWrite === 'boolean') {
       this.state.allowWrite = patch.allowWrite;
+    }
+    if (typeof patch.syncDeleteTransfers === 'boolean') {
+      this.state.syncDeleteTransfers = patch.syncDeleteTransfers;
     }
     if (patch.mode === 'lan' || patch.mode === 'hotspot') {
       this.state.mode = patch.mode;

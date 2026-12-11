@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
@@ -146,12 +147,17 @@ function openExplorerPathWindows(targetPath, selectFile = false) {
   if (process.platform !== 'win32') return false;
   try {
     const resolved = path.resolve(targetPath);
-    const args = selectFile && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
-      ? [`/select,${resolved}`]
-      : [fs.existsSync(resolved) && fs.statSync(resolved).isFile() ? path.dirname(resolved) : resolved];
+    const exists = fs.existsSync(resolved);
+    const isFile = exists && fs.statSync(resolved).isFile();
+    const safeQuoted = (p) => `"${String(p).replace(/"/g, '')}"`;
+    // explorer.exe requires /select,"<path>" verbatim — wrapping the whole "/select,..." breaks paths with spaces or "(1)" duplicates
+    const args = selectFile && isFile
+      ? [`/select,${safeQuoted(resolved)}`]
+      : [safeQuoted(isFile ? path.dirname(resolved) : resolved)];
     const child = spawn('explorer.exe', args, {
       detached: true,
       stdio: 'ignore',
+      windowsVerbatimArguments: true,
     });
     child.unref();
     return true;
@@ -254,7 +260,7 @@ async function collectFilesForPush(rootPath, relPaths) {
   return out;
 }
 
-function streamPushSingleFile({ fileItem, targetHost, targetPort, targetToken, senderName }) {
+function streamPushSingleFile({ fileItem, targetHost, targetPort, targetToken, senderName, syncKey = '' }) {
   return new Promise(async (resolve, reject) => {
     try {
       const startedAt = Date.now();
@@ -266,6 +272,7 @@ function streamPushSingleFile({ fileItem, targetHost, targetPort, targetToken, s
         sha256,
         senderName,
       });
+      if (syncKey) qs.set('syncKey', syncKey);
       const req = http.request(
         {
           host: targetHost,
@@ -548,6 +555,7 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
         port: httpPort,
         localToken: configStore.localToken,
         allowWrite: configStore.state.allowWrite,
+        syncDeleteTransfers: Boolean(configStore.state.syncDeleteTransfers),
         mode: configStore.state.mode,
         receiveDir: configStore.state.receiveDir,
         exposeAllDrives: configStore.state.exposeAllDrives,
@@ -583,6 +591,61 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
       })),
       transfers: configStore.state.transfers,
     };
+  }
+
+  async function syncDeleteRecordsToPeers(removedRecords = [], clearAll = false) {
+    const onlineMap = new Map((discovery.listPeers() || []).map((p) => [p.deviceId, p]));
+    const trustedMap = configStore.state.trustedPeers || {};
+    const targets = new Map(); // peerDeviceId -> { host, port, token, items[] }
+
+    if (clearAll) {
+      for (const [devId, tp] of Object.entries(trustedMap)) {
+        if (!tp?.token) continue;
+        const live = onlineMap.get(devId);
+        const host = live?.host || tp.host;
+        const port = live?.port || tp.port || 52384;
+        if (host) targets.set(devId, { host, port, token: tp.token, clearAll: true, items: [] });
+      }
+    } else {
+      for (const rec of removedRecords) {
+        const devId = rec.peerDeviceId;
+        if (!devId) continue;
+        const tp = trustedMap[devId];
+        if (!tp?.token) continue;
+        const live = onlineMap.get(devId);
+        const host = live?.host || tp.host;
+        const port = live?.port || tp.port || 52384;
+        if (!host) continue;
+        if (!targets.has(devId)) targets.set(devId, { host, port, token: tp.token, clearAll: false, items: [] });
+        targets.get(devId).items.push({
+          syncKey: rec.syncKey || '',
+          peerTransferId: rec.peerTransferId || '',
+          transferId: rec.id || '',
+          sha256: rec.sha256 || '',
+          fileName: rec.fileName || '',
+          size: Number(rec.size) || 0,
+        });
+      }
+    }
+
+    let syncedPeers = 0;
+    await Promise.all(
+      [...targets.values()].map(async (t) => {
+        try {
+          await postJsonToPeer({
+            host: t.host,
+            port: t.port,
+            path: '/api/v1/transfer/sync-delete',
+            token: t.token,
+            payload: { clearAll: t.clearAll, items: t.items },
+          });
+          syncedPeers++;
+        } catch {
+          // Best-effort: offline peer does not block local deletion
+        }
+      })
+    );
+    return syncedPeers;
   }
 
   async function serveStatic(req, res, pathname) {
@@ -953,9 +1016,12 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
         }
 
         if (pathname === '/api/v1/local/transfer/history' && method === 'DELETE') {
+          const syncPeers = url.searchParams.get('syncPeers') === '1' || (url.searchParams.get('syncPeers') !== '0' && Boolean(configStore.state.syncDeleteTransfers));
           configStore.clearTransfers();
+          let syncedPeers = 0;
+          if (syncPeers) syncedPeers = await syncDeleteRecordsToPeers([], true);
           emitEvent('state_changed', { reason: 'transfers_cleared' });
-          sendJson(res, 200, { ok: true });
+          sendJson(res, 200, { ok: true, syncedPeers });
           return;
         }
 
@@ -963,9 +1029,14 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
           const body = await readJsonBody(req);
           const ids = Array.isArray(body.ids) ? body.ids : body.id ? [body.id] : [];
           if (ids.length === 0) throw new HttpError(400, '请选择至少一条要删除的传输记录');
+          const syncToPeers = typeof body.syncToPeers === 'boolean' ? body.syncToPeers : Boolean(configStore.state.syncDeleteTransfers);
           const result = configStore.deleteTransfers(ids, Boolean(body.deleteLocalFiles));
+          let syncedPeers = 0;
+          if (syncToPeers && result.removedRecords.length > 0) {
+            syncedPeers = await syncDeleteRecordsToPeers(result.removedRecords, false);
+          }
           emitEvent('state_changed', { reason: 'transfers_deleted', deletedCount: result.deletedCount });
-          sendJson(res, 200, { ok: true, ...result });
+          sendJson(res, 200, { ok: true, deletedCount: result.deletedCount, deletedFilesCount: result.deletedFilesCount, syncedPeers });
           return;
         }
 
@@ -1078,19 +1149,23 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
           const failed = [];
           for (const f of files) {
             try {
+              const syncKey = crypto.randomUUID();
               const resp = await streamPushSingleFile({
                 fileItem: f,
                 targetHost: body.targetHost,
                 targetPort: body.targetPort || 52384,
                 targetToken: body.targetToken,
                 senderName: configStore.state.deviceName,
+                syncKey,
               });
               configStore.recordTransfer({
+                syncKey,
+                peerTransferId: resp.transferId || '',
                 direction: 'sent',
-                fileName: path.basename(f.fullPath),
+                fileName: resp.fileName || path.basename(f.fullPath),
                 relPath: resp.relPath || f.relPath,
                 savedPath: f.fullPath,
-                rootId: root.id,
+                rootId: 'receive',
                 mime: guessMime(f.fullPath),
                 size: f.size,
                 sha256: resp.sha256 || '',
@@ -1850,12 +1925,14 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
           const overwrite = url.searchParams.get('overwrite') !== '0';
           const expectedSha256 = url.searchParams.get('sha256') || req.headers['x-file-sha256'] || '';
           const mtimeMs = url.searchParams.get('mtime') || req.headers['x-file-mtime'] || 0;
+          const syncKey = url.searchParams.get('syncKey') || '';
           const result = await streamUploadToPath(req, root.path, relPath, {
             overwrite,
             expectedSha256,
             mtimeMs,
           });
           const record = configStore.recordTransfer({
+            syncKey,
             direction: 'received',
             fileName: result.name,
             relPath: result.path,
@@ -1870,7 +1947,7 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
             durationMs: result.durationMs,
           });
           emitEvent('transfer_received', record);
-          sendJson(res, 200, { ...result, transferId: record.id });
+          sendJson(res, 200, { ...result, fileName: result.name, relPath: result.path, transferId: record.id, syncKey });
           return;
         }
 
@@ -1881,6 +1958,7 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
           const expectedSha256 = url.searchParams.get('sha256') || req.headers['x-file-sha256'] || '';
           const mtimeMs = url.searchParams.get('mtime') || req.headers['x-file-mtime'] || 0;
           const senderName = url.searchParams.get('senderName') || caller.client?.deviceName || '已配对设备';
+          const syncKey = url.searchParams.get('syncKey') || '';
 
           const result = await streamUploadToPath(req, configStore.state.receiveDir, relPathParam, {
             overwrite: false,
@@ -1888,6 +1966,7 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
             mtimeMs,
           });
           const record = configStore.recordTransfer({
+            syncKey,
             direction: 'received',
             fileName: result.name,
             relPath: result.path,
@@ -1913,7 +1992,21 @@ export function createPeerHttpServer({ configStore, discovery, webDir, embeddedW
             mtimeMs: result.mtimeMs,
             durationMs: result.durationMs,
             transferId: record.id,
+            syncKey,
           });
+          return;
+        }
+
+        if (pathname === '/api/v1/transfer/sync-delete' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const removed = configStore.deleteTransfersBySyncMatch(caller.client?.deviceId || '', {
+            clearAll: Boolean(body.clearAll),
+            items: Array.isArray(body.items) ? body.items : [],
+          });
+          if (removed > 0) {
+            emitEvent('state_changed', { reason: 'transfers_sync_deleted', removed });
+          }
+          sendJson(res, 200, { ok: true, removed });
           return;
         }
 

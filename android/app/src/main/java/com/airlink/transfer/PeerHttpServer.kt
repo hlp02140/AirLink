@@ -57,7 +57,9 @@ class PeerHttpServer(
     private var port: Int = PeerConfig.DEFAULT_HTTP_PORT,
     private val onOpenHotspot: () -> Unit,
     private val onOpenLocalFile: (File, Boolean) -> Boolean = { _, _ -> false },
-    private val onRequestStoragePerm: () -> Unit = {}
+    private val onRequestStoragePerm: () -> Unit = {},
+    private val onRequestAppListPerm: () -> Boolean = { false },
+    private val onOpenAppSettings: () -> Unit = {}
 ) {
     private val executor = Executors.newCachedThreadPool()
     private val sseClients = CopyOnWriteArrayList<OutputStream>()
@@ -496,6 +498,7 @@ class PeerHttpServer(
                 val body = readJsonBody(req)
                 if (body.has("deviceName")) body.optString("deviceName").trim().takeIf { it.isNotEmpty() }?.let { config.deviceName = it }
                 if (body.has("allowWrite")) config.allowWrite = body.optBoolean("allowWrite", config.allowWrite)
+                if (body.has("syncDeleteTransfers")) config.syncDeleteTransfers = body.optBoolean("syncDeleteTransfers", config.syncDeleteTransfers)
                 if (body.has("mode")) {
                     val m = body.optString("mode")
                     if (m == "lan" || m == "hotspot") config.mode = m
@@ -601,10 +604,13 @@ class PeerHttpServer(
                 sendJson(req, out, 200, JSONObject().put("ok", true).put("record", rec))
             }
             req.path == "/api/v1/local/transfer/history" && req.method == "DELETE" -> {
+                val syncParam = req.query["syncPeers"]
+                val syncPeers = syncParam == "1" || (syncParam != "0" && config.syncDeleteTransfers)
                 config.transfers.clear()
                 config.save()
+                val syncedPeers = if (syncPeers) syncDeleteRecordsToPeers(emptyList(), true) else 0
                 emitEvent("state_changed", JSONObject().put("reason", "transfers_cleared"))
-                sendJson(req, out, 200, JSONObject().put("ok", true))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("syncedPeers", syncedPeers))
             }
             req.path == "/api/v1/local/transfer/delete" && req.method == "POST" -> {
                 val body = readJsonBody(req)
@@ -614,9 +620,11 @@ class PeerHttpServer(
                 }
                 if (ids.isEmpty() && body.has("id")) ids.add(body.optString("id", ""))
                 if (ids.isEmpty()) throw HttpStatusException(400, "请选择至少一条要删除的传输记录")
-                val (deletedCount, deletedFilesCount) = config.deleteTransfers(ids, body.optBoolean("deleteLocalFiles", false))
+                val syncToPeers = if (body.has("syncToPeers")) body.optBoolean("syncToPeers", config.syncDeleteTransfers) else config.syncDeleteTransfers
+                val (deletedCount, deletedFilesCount, removedRecords) = config.deleteTransfers(ids, body.optBoolean("deleteLocalFiles", false))
+                val syncedPeers = if (syncToPeers && removedRecords.isNotEmpty()) syncDeleteRecordsToPeers(removedRecords, false) else 0
                 emitEvent("state_changed", JSONObject().put("reason", "transfers_deleted").put("deletedCount", deletedCount))
-                sendJson(req, out, 200, JSONObject().put("ok", true).put("deletedCount", deletedCount).put("deletedFilesCount", deletedFilesCount))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("deletedCount", deletedCount).put("deletedFilesCount", deletedFilesCount).put("syncedPeers", syncedPeers))
             }
             req.path == "/api/v1/local/transfer/file" && (req.method == "GET" || req.method == "HEAD") -> {
                 val id = req.query["id"] ?: ""
@@ -647,6 +655,14 @@ class PeerHttpServer(
             }
             req.path == "/api/v1/local/system/request-storage-perm" && req.method == "POST" -> {
                 onRequestStoragePerm()
+                sendJson(req, out, 200, JSONObject().put("ok", true))
+            }
+            req.path == "/api/v1/local/system/request-app-list-perm" && req.method == "POST" -> {
+                val requested = onRequestAppListPerm()
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("requested", requested))
+            }
+            req.path == "/api/v1/local/system/open-app-settings" && req.method == "POST" -> {
+                onOpenAppSettings()
                 sendJson(req, out, 200, JSONObject().put("ok", true))
             }
             req.path == "/api/v1/local/system/open-folder" && req.method == "POST" -> {
@@ -705,42 +721,16 @@ class PeerHttpServer(
                     try {
                         val started = System.currentTimeMillis()
                         val sha = computeFileSha256(f)
-                        val qName = URLEncoder.encode(f.name, "UTF-8").replace("+", "%20")
-                        val qRel = URLEncoder.encode(relOut, "UTF-8").replace("+", "%20")
-                        val qSender = URLEncoder.encode(config.deviceName, "UTF-8").replace("+", "%20")
-                        val url = URL("http://$targetHost:$targetPort/api/v1/transfer/send?name=$qName&relPath=$qRel&mtime=${f.lastModified()}&sha256=$sha&senderName=$qSender")
-                        val conn = (url.openConnection() as HttpURLConnection).apply {
-                            requestMethod = "POST"
-                            doOutput = true
-                            connectTimeout = 10_000
-                            readTimeout = 0
-                            setFixedLengthStreamingMode(f.length())
-                            setRequestProperty("Authorization", "Bearer $targetToken")
-                            setRequestProperty("Content-Type", "application/octet-stream")
-                        }
-                        FileInputStream(f).use { fis ->
-                            conn.outputStream.use { os ->
-                                val buf = ByteArray(65536)
-                                while (true) {
-                                    val n = fis.read(buf)
-                                    if (n <= 0) break
-                                    os.write(buf, 0, n)
-                                }
-                                os.flush()
-                            }
-                        }
-                        val code = conn.responseCode
-                        val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader(Charsets.UTF_8)?.readText() ?: "{}"
-                        conn.disconnect()
-                        if (code == 401) throw HttpStatusException(401, "与目标设备的配对凭证已失效，请重新配对")
-                        if (code !in 200..299) throw IOException("对方拒收 ($code)")
-                        val respObj = try { JSONObject(respText) } catch (_: Exception) { JSONObject() }
+                        val syncKey = UUID.randomUUID().toString()
+                        val respObj = pushFileToPeerTransfer(f, f.name, relOut, sha, targetHost, targetPort, targetToken, syncKey)
                         config.recordTransfer(JSONObject().apply {
+                            put("syncKey", syncKey)
+                            put("peerTransferId", respObj.optString("transferId", ""))
                             put("direction", "sent")
-                            put("fileName", f.name)
+                            put("fileName", respObj.optString("fileName", f.name))
                             put("relPath", respObj.optString("relPath", relOut))
                             put("savedPath", f.absolutePath)
-                            put("rootId", root.id)
+                            put("rootId", "receive")
                             put("mime", guessMime(f.name))
                             put("size", f.length())
                             put("sha256", sha)
@@ -1161,7 +1151,7 @@ class PeerHttpServer(
             req.path == "/api/v1/local/apps/list" && req.method == "GET" -> {
                 val includeSystem = req.query["includeSystem"] == "1"
                 val apps = InstalledAppsHelper.listInstalledApps(context, includeSystem)
-                sendJson(req, out, 200, JSONObject().put("ok", true).put("supported", true).put("apps", apps))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("supported", true).put("permissionLimited", apps.length() <= 1).put("apps", apps))
             }
             req.path == "/api/v1/local/apps/icon" && req.method == "GET" -> {
                 val pkg = req.query["pkg"] ?: ""
@@ -1195,6 +1185,7 @@ class PeerHttpServer(
                         val started = System.currentTimeMillis()
                         prepared = InstalledAppsHelper.prepareExport(context, pkg)
                         val sha = computeFileSha256(prepared.file)
+                        val syncKey = UUID.randomUUID().toString()
                         val respObj = pushFileToPeerTransfer(
                             prepared.file,
                             prepared.fileName,
@@ -1202,11 +1193,14 @@ class PeerHttpServer(
                             sha,
                             targetHost,
                             targetPort,
-                            targetToken
+                            targetToken,
+                            syncKey
                         )
                         config.recordTransfer(JSONObject().apply {
+                            put("syncKey", syncKey)
+                            put("peerTransferId", respObj.optString("transferId", ""))
                             put("direction", "sent")
-                            put("fileName", prepared.fileName)
+                            put("fileName", respObj.optString("fileName", prepared.fileName))
                             put("relPath", respObj.optString("relPath", prepared.fileName))
                             put("savedPath", if (!prepared.isTemporary) prepared.file.absolutePath else "")
                             put("rootId", "receive")
@@ -1534,10 +1528,13 @@ class PeerHttpServer(
                     for (sf in batch.files) {
                         try {
                             val started = System.currentTimeMillis()
-                            val respObj = pushFileToPeerTransfer(sf.file, sf.name, sf.name, sf.sha256, tHost, tPort, tToken)
+                            val syncKey = UUID.randomUUID().toString()
+                            val respObj = pushFileToPeerTransfer(sf.file, sf.name, sf.name, sf.sha256, tHost, tPort, tToken, syncKey)
                             config.recordTransfer(JSONObject().apply {
+                                put("syncKey", syncKey)
+                                put("peerTransferId", respObj.optString("transferId", ""))
                                 put("direction", "sent")
-                                put("fileName", sf.name)
+                                put("fileName", respObj.optString("fileName", sf.name))
                                 put("relPath", respObj.optString("relPath", sf.name))
                                 put("savedPath", "")
                                 put("rootId", "receive")
@@ -1572,6 +1569,51 @@ class PeerHttpServer(
         }
     }
 
+    private fun syncDeleteRecordsToPeers(removedRecords: List<JSONObject>, clearAll: Boolean): Int {
+        val onlineMap = discovery.listPeers().associateBy { it.deviceId }
+        val grouped = linkedMapOf<String, MutableList<JSONObject>>()
+        if (clearAll) {
+            for (devId in config.trustedPeers.keys) grouped[devId] = mutableListOf()
+        } else {
+            for (rec in removedRecords) {
+                val devId = rec.optString("peerDeviceId", "")
+                if (devId.isBlank()) continue
+                grouped.getOrPut(devId) { mutableListOf() }.add(JSONObject().apply {
+                    put("syncKey", rec.optString("syncKey", ""))
+                    put("peerTransferId", rec.optString("peerTransferId", ""))
+                    put("transferId", rec.optString("id", ""))
+                    put("sha256", rec.optString("sha256", ""))
+                    put("fileName", rec.optString("fileName", ""))
+                    put("size", rec.optLong("size", 0L))
+                })
+            }
+        }
+        var syncedPeers = 0
+        for ((devId, items) in grouped) {
+            val tp = config.trustedPeers[devId] ?: continue
+            if (tp.token.isBlank()) continue
+            val live = onlineMap[devId]
+            val host = live?.host?.takeIf { it.isNotBlank() } ?: tp.host
+            val port = live?.port ?: tp.port
+            if (host.isBlank()) continue
+            try {
+                val arr = JSONArray()
+                for (it in items) arr.put(it)
+                postJsonToPeer(
+                    host,
+                    port,
+                    "/api/v1/transfer/sync-delete",
+                    tp.token,
+                    JSONObject().put("clearAll", clearAll).put("items", arr)
+                )
+                syncedPeers++
+            } catch (_: Exception) {
+                // Best-effort sync
+            }
+        }
+        return syncedPeers
+    }
+
     private fun pushFileToPeerTransfer(
         file: File,
         sendName: String,
@@ -1579,12 +1621,14 @@ class PeerHttpServer(
         sha256: String,
         targetHost: String,
         targetPort: Int,
-        targetToken: String
+        targetToken: String,
+        syncKey: String = ""
     ): JSONObject {
         val qName = URLEncoder.encode(sendName, "UTF-8").replace("+", "%20")
         val qRel = URLEncoder.encode(relOut, "UTF-8").replace("+", "%20")
         val qSender = URLEncoder.encode(config.deviceName, "UTF-8").replace("+", "%20")
-        val url = URL("http://$targetHost:$targetPort/api/v1/transfer/send?name=$qName&relPath=$qRel&mtime=${file.lastModified()}&sha256=$sha256&senderName=$qSender")
+        val qSync = if (syncKey.isNotBlank()) "&syncKey=${URLEncoder.encode(syncKey, "UTF-8")}" else ""
+        val url = URL("http://$targetHost:$targetPort/api/v1/transfer/send?name=$qName&relPath=$qRel&mtime=${file.lastModified()}&sha256=$sha256&senderName=$qSender$qSync")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -1622,7 +1666,7 @@ class PeerHttpServer(
             req.path == "/api/v1/apps/list" && req.method == "GET" -> {
                 val includeSystem = req.query["includeSystem"] == "1"
                 val apps = InstalledAppsHelper.listInstalledApps(context, includeSystem)
-                sendJson(req, out, 200, JSONObject().put("ok", true).put("supported", true).put("apps", apps))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("supported", true).put("permissionLimited", apps.length() <= 1).put("apps", apps))
             }
             req.path == "/api/v1/apps/icon" && req.method == "GET" -> {
                 val pkg = req.query["pkg"] ?: ""
@@ -1896,8 +1940,10 @@ class PeerHttpServer(
                 val overwrite = req.query["overwrite"] != "0"
                 val expectedSha = req.query["sha256"] ?: req.headers["x-file-sha256"] ?: ""
                 val mtime = (req.query["mtime"] ?: req.headers["x-file-mtime"] ?: "0").toLongOrNull() ?: 0L
+                val syncKey = req.query["syncKey"] ?: ""
                 val res = streamUpload(req, File(root.path), rel, overwrite, expectedSha, mtime)
                 val rec = config.recordTransfer(JSONObject().apply {
+                    put("syncKey", syncKey)
                     put("direction", "received")
                     put("fileName", res.getString("name"))
                     put("relPath", res.getString("path"))
@@ -1912,7 +1958,10 @@ class PeerHttpServer(
                     put("durationMs", res.getLong("durationMs"))
                 })
                 emitEvent("transfer_received", rec)
+                res.put("fileName", res.getString("name"))
+                res.put("relPath", res.getString("path"))
                 res.put("transferId", rec.getString("id"))
+                res.put("syncKey", syncKey)
                 sendJson(req, out, 200, res)
             }
             req.path == "/api/v1/transfer/send" && (req.method == "POST" || req.method == "PUT") -> {
@@ -1920,8 +1969,10 @@ class PeerHttpServer(
                 val expectedSha = req.query["sha256"] ?: req.headers["x-file-sha256"] ?: ""
                 val mtime = (req.query["mtime"] ?: req.headers["x-file-mtime"] ?: "0").toLongOrNull() ?: 0L
                 val senderName = req.query["senderName"] ?: caller.client?.deviceName ?: "已配对设备"
+                val syncKey = req.query["syncKey"] ?: ""
                 val res = streamUpload(req, File(config.receiveDir), rel, false, expectedSha, mtime)
                 val rec = config.recordTransfer(JSONObject().apply {
+                    put("syncKey", syncKey)
                     put("direction", "received")
                     put("fileName", res.getString("name"))
                     put("relPath", res.getString("path"))
@@ -1947,7 +1998,19 @@ class PeerHttpServer(
                     put("mtimeMs", res.getLong("mtimeMs"))
                     put("durationMs", res.getLong("durationMs"))
                     put("transferId", rec.getString("id"))
+                    put("syncKey", syncKey)
                 })
+            }
+            req.path == "/api/v1/transfer/sync-delete" && req.method == "POST" -> {
+                val body = readJsonBody(req)
+                val clearAll = body.optBoolean("clearAll", false)
+                val items = mutableListOf<JSONObject>()
+                body.optJSONArray("items")?.let { arr ->
+                    for (i in 0 until arr.length()) items.add(arr.getJSONObject(i))
+                }
+                val removed = config.deleteTransfersBySyncMatch(caller.client?.deviceId ?: "", clearAll, items)
+                if (removed > 0) emitEvent("state_changed", JSONObject().put("reason", "transfers_sync_deleted").put("removed", removed))
+                sendJson(req, out, 200, JSONObject().put("ok", true).put("removed", removed))
             }
             req.path == "/api/v1/fs/mkdir" && req.method == "POST" -> {
                 if (!canWrite) throw HttpStatusException(403, "目标设备当前为只读模式")
@@ -2451,6 +2514,7 @@ class PeerHttpServer(
                 put("port", port)
                 put("localToken", config.localToken)
                 put("allowWrite", config.allowWrite)
+                put("syncDeleteTransfers", config.syncDeleteTransfers)
                 put("hasAllFilesPermission", Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager())
                 put("mode", config.mode)
                 put("receiveDir", config.receiveDir)

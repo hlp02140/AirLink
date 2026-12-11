@@ -1532,6 +1532,10 @@ button {
   gap: 8px;
 }
 
+.drawer-backdrop {
+  display: none;
+}
+
 .mobile-nav {
   display: none;
 }
@@ -1547,16 +1551,38 @@ button {
     height: 100dvh;
   }
 
-  .sidebar {
-    display: none;
+  .drawer-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.38);
+    z-index: 940;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
   }
 
-  .sidebar.mobile-open {
+  .drawer-backdrop.open {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .sidebar {
     display: flex;
     position: fixed;
     inset: 0 56px 0 0;
     z-index: 950;
     box-shadow: var(--shadow-lg);
+    transform: translateX(-105%);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    pointer-events: none;
+    will-change: transform;
+    touch-action: pan-y;
+  }
+
+  .sidebar.mobile-open {
+    transform: translateX(0);
+    pointer-events: auto;
   }
 
   .topbar {
@@ -2005,8 +2031,8 @@ button {
 @media (max-width: 860px) {
   .chat-shell {
     grid-template-columns: minmax(0, 1fr);
-    height: calc(100dvh - 146px);
-    min-height: 440px;
+    height: calc(var(--vvh, 100dvh) - 142px);
+    min-height: 0;
   }
 
   .chat-sidebar {
@@ -2023,6 +2049,54 @@ button {
 
   .chat-shell.mobile-thread .chat-main {
     display: flex;
+  }
+
+  /* Inside a mobile chat thread: hide bottom 6-tab bar so soft keyboard & composer are never obstructed */
+  body.mobile-chat-thread .mobile-nav {
+    display: none !important;
+  }
+
+  body.mobile-chat-thread .workspace-body {
+    padding: 8px 8px 8px;
+    overflow: hidden;
+  }
+
+  body.mobile-chat-thread .chat-shell {
+    height: calc(var(--vvh, 100dvh) - 72px);
+    min-height: 0;
+  }
+
+  body.mobile-chat-thread.keyboard-open .topbar {
+    height: 46px;
+  }
+
+  body.mobile-chat-thread.keyboard-open .chat-shell {
+    height: calc(var(--vvh, 100dvh) - 62px);
+  }
+
+  body.mobile-chat-thread.keyboard-open .chat-head {
+    padding: 7px 10px;
+    gap: 6px;
+  }
+
+  body.mobile-chat-thread.keyboard-open .chat-head-folder-line {
+    display: none;
+  }
+
+  body.mobile-chat-thread.keyboard-open .chat-composer {
+    padding: 6px 10px 8px;
+    gap: 6px;
+  }
+
+  body.mobile-chat-thread.keyboard-open .chat-composer-tools {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+
+  body.mobile-chat-thread.keyboard-open .chat-composer-tools > div {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
   }
 
   .chat-mobile-back {

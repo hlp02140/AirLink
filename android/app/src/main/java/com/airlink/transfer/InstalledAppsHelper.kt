@@ -1,7 +1,9 @@
 package com.airlink.transfer
 
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.LauncherApps
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -9,6 +11,7 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.os.Process
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
@@ -61,7 +64,40 @@ object InstalledAppsHelper {
 
     fun listInstalledApps(context: Context, includeSystem: Boolean = false): JSONArray {
         val pm = context.packageManager
-        val pkgs = getInstalledPackagesCompat(pm)
+        val pkgMap = LinkedHashMap<String, PackageInfo>()
+        try {
+            for (pi in getInstalledPackagesCompat(pm)) {
+                pkgMap[pi.packageName] = pi
+            }
+        } catch (_: Exception) {}
+
+        // Merge LauncherApps & queryIntentActivities for OEM ROMs (vivo/MIUI/ColorOS) where getInstalledPackages may be filtered
+        try {
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val activities = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+            }
+            for (ri in activities) {
+                val pkg = ri.activityInfo?.packageName ?: continue
+                if (!pkgMap.containsKey(pkg)) {
+                    try { pkgMap[pkg] = getPackageInfoCompat(pm, pkg) } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
+
+        try {
+            val la = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+            la?.getActivityList(null, Process.myUserHandle())?.forEach { info ->
+                val pkg = info.applicationInfo?.packageName ?: return@forEach
+                if (!pkgMap.containsKey(pkg)) {
+                    try { pkgMap[pkg] = getPackageInfoCompat(pm, pkg) } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
+
         data class Entry(
             val pkg: String,
             val name: String,
@@ -74,7 +110,7 @@ object InstalledAppsHelper {
         )
 
         val entries = mutableListOf<Entry>()
-        for (pi in pkgs) {
+        for (pi in pkgMap.values) {
             val ai = pi.applicationInfo ?: continue
             val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
                 (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0

@@ -57,7 +57,7 @@ data class PendingPairRequest(
 class PeerConfig(private val context: Context) {
     companion object {
         const val PROTOCOL_VERSION = "airlink-v1"
-        const val APP_VERSION = "1.6.0"
+        const val APP_VERSION = "1.7.0"
         const val REPO_URL = "https://github.com/hlp02140/AirLink"
         const val DEFAULT_HTTP_PORT = 52384
         const val DISCOVERY_UDP_PORT = 52385
@@ -86,6 +86,7 @@ class PeerConfig(private val context: Context) {
     @Volatile var deviceId: String = stableAndroidDeviceId()
     @Volatile var deviceName: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "Android 手机" }
     @Volatile var allowWrite: Boolean = true
+    @Volatile var syncDeleteTransfers: Boolean = false
     @Volatile var mode: String = "lan"
     @Volatile var receiveDir: String = ""
     @Volatile var hotspotSsid: String = ""
@@ -154,6 +155,7 @@ class PeerConfig(private val context: Context) {
                 deviceId = obj.optString("deviceId", deviceId).ifBlank { deviceId }
                 deviceName = obj.optString("deviceName", deviceName).ifBlank { deviceName }
                 allowWrite = obj.optBoolean("allowWrite", true)
+                syncDeleteTransfers = obj.optBoolean("syncDeleteTransfers", false)
                 mode = if (obj.optString("mode") == "hotspot") "hotspot" else "lan"
                 receiveDir = obj.optString("receiveDir", receiveDir).ifBlank { receiveDir }
                 hotspotSsid = obj.optString("hotspotSsid", "")
@@ -254,6 +256,7 @@ class PeerConfig(private val context: Context) {
             put("deviceId", deviceId)
             put("deviceName", deviceName)
             put("allowWrite", allowWrite)
+            put("syncDeleteTransfers", syncDeleteTransfers)
             put("mode", mode)
             put("receiveDir", receiveDir)
             put("hotspotSsid", hotspotSsid)
@@ -481,16 +484,18 @@ class PeerConfig(private val context: Context) {
     }
 
     @Synchronized
-    fun deleteTransfers(ids: List<String>, deleteLocalFiles: Boolean = false): Pair<Int, Int> {
+    fun deleteTransfers(ids: List<String>, deleteLocalFiles: Boolean = false): Triple<Int, Int, List<JSONObject>> {
         val idSet = ids.filter { it.isNotBlank() }.toSet()
-        if (idSet.isEmpty()) return 0 to 0
+        if (idSet.isEmpty()) return Triple(0, 0, emptyList())
         var deletedCount = 0
         var deletedFilesCount = 0
+        val removedRecords = mutableListOf<JSONObject>()
         val it = transfers.iterator()
         while (it.hasNext()) {
             val rec = it.next()
             if (rec.optString("id") in idSet) {
                 it.remove()
+                removedRecords.add(rec)
                 deletedCount++
                 if (deleteLocalFiles && rec.optString("direction") == "received") {
                     val savedPath = rec.optString("savedPath", "")
@@ -504,6 +509,49 @@ class PeerConfig(private val context: Context) {
             }
         }
         if (deletedCount > 0) save()
-        return deletedCount to deletedFilesCount
+        return Triple(deletedCount, deletedFilesCount, removedRecords)
+    }
+
+    @Synchronized
+    fun deleteTransfersBySyncMatch(callerDeviceId: String, clearAll: Boolean, items: List<JSONObject>): Int {
+        var removed = 0
+        val it = transfers.iterator()
+        while (it.hasNext()) {
+            val rec = it.next()
+            if (clearAll) {
+                if (callerDeviceId.isNotBlank() && rec.optString("peerDeviceId") == callerDeviceId) {
+                    it.remove()
+                    removed++
+                }
+                continue
+            }
+            val recId = rec.optString("id", "")
+            val recSyncKey = rec.optString("syncKey", "")
+            val recPeerTid = rec.optString("peerTransferId", "")
+            val recSha = rec.optString("sha256", "")
+            val recName = rec.optString("fileName", "")
+            val recSize = rec.optLong("size", -1L)
+            val recPeerId = rec.optString("peerDeviceId", "")
+            if (callerDeviceId.isNotBlank() && recPeerId.isNotBlank() && recPeerId != callerDeviceId) continue
+
+            val matched = items.any { q ->
+                val qSync = q.optString("syncKey", "")
+                val qPeerTid = q.optString("peerTransferId", "")
+                val qTid = q.optString("transferId", "")
+                val qSha = q.optString("sha256", "")
+                val qName = q.optString("fileName", "")
+                val qSize = q.optLong("size", -2L)
+                (qSync.isNotBlank() && recSyncKey.isNotBlank() && qSync == recSyncKey) ||
+                    (qPeerTid.isNotBlank() && recId == qPeerTid) ||
+                    (qTid.isNotBlank() && recPeerTid == qTid) ||
+                    (qSync.isBlank() && qSha.isNotBlank() && recSha == qSha && qName.isNotBlank() && recName == qName && recSize == qSize)
+            }
+            if (matched) {
+                it.remove()
+                removed++
+            }
+        }
+        if (removed > 0) save()
+        return removed
     }
 }

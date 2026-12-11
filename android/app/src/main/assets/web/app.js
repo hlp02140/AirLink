@@ -23,6 +23,7 @@ const appState = {
   selectedQrIp: '',
   hotspotSubTab: 'host', // host | client
   queueTab: 'sent', // sent | received
+  queueSelectMode: false,
   historyFilter: 'received', // received | sent | all
   historySelectMode: false,
   selectedTransferIds: new Set(),
@@ -766,11 +767,82 @@ function bindStaticListeners() {
 
   const btnMenu = document.getElementById('btnMobileMenu');
   const closeDrawer = document.getElementById('closeDrawerBtn');
-  btnMenu.addEventListener('click', () => {
-    document.getElementById('sidebar').classList.add('mobile-open');
-    closeDrawer.style.display = 'inline-flex';
-  });
+  const sidebarEl = document.getElementById('sidebar');
+  const backdropEl = document.getElementById('drawerBackdrop');
+
+  btnMenu.addEventListener('click', openMobileDrawer);
   closeDrawer.addEventListener('click', closeMobileDrawer);
+  backdropEl?.addEventListener('click', closeMobileDrawer);
+
+  // Smooth touch swipe-left gesture to close mobile sidebar drawer + left-edge swipe-right to open
+  let drawerSwipe = null;
+  sidebarEl?.addEventListener('touchstart', (e) => {
+    if (window.innerWidth > 860 || !sidebarEl.classList.contains('mobile-open') || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    drawerSwipe = { startX: t.clientX, startY: t.clientY, startTime: Date.now(), locked: false, dx: 0 };
+  }, { passive: true });
+
+  sidebarEl?.addEventListener('touchmove', (e) => {
+    if (!drawerSwipe || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - drawerSwipe.startX;
+    const dy = t.clientY - drawerSwipe.startY;
+    if (!drawerSwipe.locked) {
+      if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 10) {
+        drawerSwipe = null;
+        return;
+      }
+      if (dx < -10) drawerSwipe.locked = true;
+    }
+    if (drawerSwipe.locked) {
+      const clamped = Math.min(0, dx);
+      drawerSwipe.dx = clamped;
+      sidebarEl.style.transition = 'none';
+      sidebarEl.style.transform = `translateX(${clamped}px)`;
+    }
+  }, { passive: true });
+
+  const finishDrawerSwipe = () => {
+    if (!drawerSwipe) return;
+    const { dx, startTime, locked } = drawerSwipe;
+    drawerSwipe = null;
+    sidebarEl.style.transition = '';
+    sidebarEl.style.transform = '';
+    if (!locked) return;
+    const elapsed = Math.max(1, Date.now() - startTime);
+    const velocity = Math.abs(dx) / elapsed;
+    if (dx < -55 || (dx < -25 && velocity > 0.35)) {
+      closeMobileDrawer();
+    }
+  };
+  sidebarEl?.addEventListener('touchend', finishDrawerSwipe, { passive: true });
+  sidebarEl?.addEventListener('touchcancel', finishDrawerSwipe, { passive: true });
+
+  // Also allow swipe-left on backdrop OR left-edge swipe-right on page to open drawer
+  let edgeSwipe = null;
+  document.addEventListener('touchstart', (e) => {
+    if (window.innerWidth > 860 || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (sidebarEl?.classList.contains('mobile-open')) {
+      if (e.target === backdropEl) edgeSwipe = { mode: 'close', startX: t.clientX, startY: t.clientY };
+      return;
+    }
+    if (t.clientX <= 24 && !appState.lightbox && !document.getElementById('modalRoot')?.innerHTML) {
+      edgeSwipe = { mode: 'open', startX: t.clientX, startY: t.clientY };
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchend', (e) => {
+    if (!edgeSwipe || e.changedTouches.length !== 1) { edgeSwipe = null; return; }
+    const t = e.changedTouches[0];
+    const dx = t.clientX - edgeSwipe.startX;
+    const dy = t.clientY - edgeSwipe.startY;
+    const mode = edgeSwipe.mode;
+    edgeSwipe = null;
+    if (Math.abs(dy) > Math.abs(dx)) return;
+    if (mode === 'close' && dx < -40) closeMobileDrawer();
+    if (mode === 'open' && dx > 55) openMobileDrawer();
+  }, { passive: true });
 
   document.getElementById('hiddenFileInput').addEventListener('change', (e) => {
     const files = Array.from(e.target.files || []).map((file) => ({ file, relPath: file.name }));
@@ -811,8 +883,21 @@ function bindStaticListeners() {
     document.getElementById('btnMobileMenu').style.display = mobile ? 'inline-flex' : 'none';
     document.getElementById('mobileTopTitle').style.display = mobile ? 'block' : 'none';
     if (!mobile) closeMobileDrawer();
+    syncMobileChatViewportMode();
   };
   window.addEventListener('resize', updateResponsiveControls);
+  if (window.visualViewport) {
+    const onVisualViewportChange = () => {
+      const vv = window.visualViewport;
+      document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
+      const kbOpen = window.innerWidth <= 860 && (window.innerHeight - vv.height > 120);
+      document.body.classList.toggle('keyboard-open', kbOpen);
+      if (kbOpen && appState.activeTab === 'chat') scrollChatToBottom();
+    };
+    window.visualViewport.addEventListener('resize', onVisualViewportChange);
+    window.visualViewport.addEventListener('scroll', onVisualViewportChange);
+    onVisualViewportChange();
+  }
   updateResponsiveControls();
 
   // Auto-sync live queue, transfer history & permissions whenever app returns to foreground
@@ -824,6 +909,9 @@ function bindStaticListeners() {
     } else if (appState.activeTab === 'chat') {
       loadChatDialogs(true, true).catch(() => {});
     }
+    if (typeof window.__airlinkOnAppListPermResult === 'function') {
+      window.__airlinkOnAppListPermResult();
+    }
   };
   window.__airlinkOnResume = refreshOnResume;
   document.addEventListener('visibilitychange', () => {
@@ -831,9 +919,36 @@ function bindStaticListeners() {
   });
 }
 
+function openMobileDrawer() {
+  const sb = document.getElementById('sidebar');
+  if (sb) {
+    sb.style.transform = '';
+    sb.classList.add('mobile-open');
+  }
+  document.getElementById('drawerBackdrop')?.classList.add('open');
+  const closeBtn = document.getElementById('closeDrawerBtn');
+  if (closeBtn) closeBtn.style.display = 'inline-flex';
+}
+
 function closeMobileDrawer() {
-  document.getElementById('sidebar').classList.remove('mobile-open');
-  document.getElementById('closeDrawerBtn').style.display = 'none';
+  const sb = document.getElementById('sidebar');
+  if (sb) {
+    sb.style.transform = '';
+    sb.classList.remove('mobile-open');
+  }
+  document.getElementById('drawerBackdrop')?.classList.remove('open');
+  const closeBtn = document.getElementById('closeDrawerBtn');
+  if (closeBtn) closeBtn.style.display = 'none';
+}
+
+function syncMobileChatViewportMode() {
+  const inThread =
+    window.innerWidth <= 860 &&
+    appState.activeTab === 'chat' &&
+    Boolean(appState.chat.mobileShowThread) &&
+    Boolean(appState.chat.activeChatId);
+  document.body.classList.toggle('mobile-chat-thread', inThread);
+  if (!inThread) document.body.classList.remove('keyboard-open');
 }
 
 function syncActiveTabButtons() {
@@ -895,7 +1010,7 @@ function renderChrome() {
     document.getElementById('selfNameDisplay').textContent = self.deviceName;
     document.getElementById('selfIpDisplay').textContent = `${network.preferredIp}:${self.port}`;
     const brandSub = document.getElementById('brandSub');
-    if (brandSub) brandSub.textContent = `原样无损 · v${self.version || '1.6.0'}`;
+    if (brandSub) brandSub.textContent = `原样无损 · v${self.version || '1.7.0'}`;
     const badge = document.getElementById('selfPermBadge');
     badge.textContent = self.allowWrite ? '允许修改' : '仅只读';
     badge.className = `pill ${self.allowWrite ? 'pill-success' : 'pill-warning'}`;
@@ -1447,6 +1562,7 @@ function bindTargetBannerEvents(target) {
 // ---------------- View Dispatcher ----------------
 
 function renderCurrentView() {
+  syncMobileChatViewportMode();
   const root = document.getElementById('viewRoot');
   if (!appState.isLocalHost && !appState.remoteAuth?.token) {
     renderRemoteGuestGate(root);
@@ -1567,6 +1683,33 @@ function renderTransferView(root) {
   const { activeQueue, persistedSent, totalCount: sentQueueCount } = getUnifiedSentLists();
   const recvQueueCount = receivedRecords.length;
 
+  const visiblePersistedQueue = appState.queueTab === 'sent'
+    ? (appState.queueSelectMode ? persistedSent : persistedSent.slice(0, 50))
+    : (appState.queueSelectMode ? receivedRecords : receivedRecords.slice(0, 50));
+  const visibleIdSet = new Set(visiblePersistedQueue.map((t) => t.id));
+  for (const sid of [...appState.selectedTransferIds]) {
+    if (!visibleIdSet.has(sid)) appState.selectedTransferIds.delete(sid);
+  }
+  const selCount = appState.selectedTransferIds.size;
+  const selectMode = appState.queueSelectMode && visiblePersistedQueue.length > 0;
+  const renderQCard = (t) => renderTransferRecordCard(t, { selectable: selectMode, checked: appState.selectedTransferIds.has(t.id) });
+
+  const queueBatchBarHtml = selectMode
+    ? `
+      <div class="batch-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:13px">已选 ${selCount} / ${visiblePersistedQueue.length} 条</strong>
+          <button class="btn btn-secondary btn-sm" id="qSelAllBtn">全选</button>
+          <button class="btn btn-secondary btn-sm" id="qInvSelBtn">反选</button>
+          <button class="btn btn-secondary btn-sm" id="qClearSelBtn">清空</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-danger btn-sm" id="qBatchDelBtn" ${selCount === 0 ? 'disabled' : ''}>删除所选 (${selCount})</button>
+          <button class="btn btn-secondary btn-sm" id="qExitSelBtn">完成</button>
+        </div>
+      </div>`
+    : '';
+
   let queueBodyHtml = '';
   if (appState.queueTab === 'sent') {
     if (sentQueueCount === 0) {
@@ -1574,14 +1717,14 @@ function renderTransferView(root) {
     } else {
       queueBodyHtml = `<div class="queue-list" id="transferQueueList">
         ${activeQueue.map(renderSentQueueItem).join('')}
-        ${persistedSent.slice(0, 12).map((t) => renderTransferRecordCard(t)).join('')}
+        ${visiblePersistedQueue.map(renderQCard).join('')}
       </div>`;
     }
   } else {
     if (recvQueueCount === 0) {
       queueBodyHtml = `<div class="empty-state" style="padding:22px 12px">暂无已接收文件，对方发送文件后将实时显示在这里</div>`;
     } else {
-      queueBodyHtml = `<div class="queue-list" id="receivedQueueList">${receivedRecords.slice(0, 12).map((t) => renderTransferRecordCard(t)).join('')}</div>`;
+      queueBodyHtml = `<div class="queue-list" id="receivedQueueList">${visiblePersistedQueue.map(renderQCard).join('')}</div>`;
     }
   }
 
@@ -1617,17 +1760,19 @@ function renderTransferView(root) {
       <div class="card-header">
         <div>
           <h3 class="card-title">实时传输队列</h3>
-          <p class="card-subtitle">发送与接收分开展示，支持直接预览封面与一键打开所在位置</p>
+          <p class="card-subtitle">发送与接收分开展示，支持预览封面、定位原文件及批量管理记录</p>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <div class="seg-pills">
             <button class="seg-pill ${appState.queueTab === 'sent' ? 'active' : ''}" data-qtab="sent" type="button">已发送 (${sentQueueCount})</button>
             <button class="seg-pill ${appState.queueTab === 'received' ? 'active' : ''}" data-qtab="received" type="button">已接收 (${recvQueueCount})</button>
           </div>
+          ${appState.isLocalHost && visiblePersistedQueue.length > 0 ? `<button class="btn ${appState.queueSelectMode ? 'btn-accent' : 'btn-secondary'} btn-sm" id="btnQueueManageToggle">${appState.queueSelectMode ? '退出批量' : '批量管理'}</button>` : ''}
           ${appState.queueTab === 'sent' && activeQueue.some((q) => !['hashing', 'uploading', 'verifying'].includes(q.status)) ? `<button class="btn btn-secondary btn-sm" id="btnClearFinishedQueue">清除已完成</button>` : ''}
           ${appState.isLocalHost ? `<button class="btn btn-secondary btn-sm" id="btnGoAllHistory">全部收发文件</button>` : ''}
         </div>
       </div>
+      ${queueBatchBarHtml}
       ${queueBodyHtml}
     </div>`;
 
@@ -1648,6 +1793,34 @@ function renderTransferView(root) {
   document.getElementById('btnPullAndroidApps')?.addEventListener('click', () => {
     if (canSend) openInstalledAppsModal({ mode: 'pull-receive', targetPeer: target });
   });
+  document.getElementById('btnQueueManageToggle')?.addEventListener('click', () => {
+    appState.queueSelectMode = !appState.queueSelectMode;
+    if (!appState.queueSelectMode) appState.selectedTransferIds.clear();
+    renderCurrentView();
+  });
+  document.getElementById('qExitSelBtn')?.addEventListener('click', () => {
+    appState.queueSelectMode = false;
+    appState.selectedTransferIds.clear();
+    renderCurrentView();
+  });
+  document.getElementById('qSelAllBtn')?.addEventListener('click', () => {
+    for (const t of visiblePersistedQueue) appState.selectedTransferIds.add(t.id);
+    renderCurrentView();
+  });
+  document.getElementById('qInvSelBtn')?.addEventListener('click', () => {
+    for (const t of visiblePersistedQueue) {
+      if (appState.selectedTransferIds.has(t.id)) appState.selectedTransferIds.delete(t.id);
+      else appState.selectedTransferIds.add(t.id);
+    }
+    renderCurrentView();
+  });
+  document.getElementById('qClearSelBtn')?.addEventListener('click', () => {
+    appState.selectedTransferIds.clear();
+    renderCurrentView();
+  });
+  document.getElementById('qBatchDelBtn')?.addEventListener('click', () => {
+    confirmDeleteTransfers([...appState.selectedTransferIds]);
+  });
   document.getElementById('btnClearFinishedQueue')?.addEventListener('click', () => {
     appState.uploadQueue = appState.uploadQueue.filter((q) => ['hashing', 'uploading', 'verifying'].includes(q.status));
     renderCurrentView();
@@ -1656,6 +1829,7 @@ function renderTransferView(root) {
   root.querySelectorAll('[data-qtab]').forEach((b) => {
     b.addEventListener('click', () => {
       appState.queueTab = b.dataset.qtab;
+      appState.selectedTransferIds.clear();
       renderCurrentView();
     });
   });
@@ -1914,6 +2088,7 @@ function confirmDeleteTransfers(ids) {
   const all = appState.local?.transfers || [];
   const matched = cleanIds.map((id) => all.find((t) => t.id === id)).filter(Boolean);
   const hasLocalRecvFiles = matched.some((t) => t.direction === 'received' && t.savedPath);
+  const defaultSyncDel = Boolean(appState.local?.self?.syncDeleteTransfers);
   const title = cleanIds.length === 1
     ? `删除传输记录「${matched[0]?.fileName || ''}」？`
     : `确认批量删除 ${cleanIds.length} 条传输记录？`;
@@ -1925,10 +2100,14 @@ function confirmDeleteTransfers(ids) {
     </div>
     <div class="modal-body">
       <p style="margin:0;color:var(--text-secondary)">默认仅删除界面中的传输历史记录，不会影响你手机或电脑里已经保存的文件。</p>
+      <label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--border);cursor:pointer;font-size:13px">
+        <input type="checkbox" id="chkSyncDeletePeers" class="file-check" style="margin-top:2px" ${defaultSyncDel ? 'checked' : ''} />
+        <span><strong>双端同步删除记录</strong>：同时通知对方在线设备删除对应的传输记录（仅删记录，不删对方本地文件；可在「设置与权限」更改默认开关）</span>
+      </label>
       ${hasLocalRecvFiles
-        ? `<label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--border);cursor:pointer;font-size:13px">
+        ? `<label style="display:flex;align-items:flex-start;gap:8px;margin-top:6px;padding:10px 12px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--border);cursor:pointer;font-size:13px">
             <input type="checkbox" id="chkDelTransferFiles" class="file-check" style="margin-top:2px" />
-            <span>同时彻底删除所选「已接收」记录对应的本地磁盘文件（不可恢复）</span>
+            <span>同时彻底删除所选「已接收」记录对应的本机磁盘文件（不可恢复）</span>
           </label>`
         : ''}
     </div>
@@ -1939,23 +2118,23 @@ function confirmDeleteTransfers(ids) {
 
   document.getElementById('btnConfirmDelTransfers')?.addEventListener('click', async () => {
     const deleteLocalFiles = Boolean(document.getElementById('chkDelTransferFiles')?.checked);
+    const syncToPeers = Boolean(document.getElementById('chkSyncDeletePeers')?.checked);
     try {
       const res = await apiJson('/api/v1/local/transfer/delete', {
         method: 'POST',
-        body: JSON.stringify({ ids: cleanIds, deleteLocalFiles }),
+        body: JSON.stringify({ ids: cleanIds, deleteLocalFiles, syncToPeers }),
       });
       for (const id of cleanIds) appState.selectedTransferIds.delete(id);
       if (appState.selectedTransferIds.size === 0 && cleanIds.length > 1) {
         appState.historySelectMode = false;
+        appState.queueSelectMode = false;
       }
       closeModal();
       await loadLocalState();
-      showToast(
-        res.deletedFilesCount > 0
-          ? `已删除 ${res.deletedCount} 条记录及 ${res.deletedFilesCount} 个本地文件`
-          : `已删除 ${res.deletedCount} 条传输记录`,
-        'success'
-      );
+      const parts = [`已删除 ${res.deletedCount} 条传输记录`];
+      if (res.deletedFilesCount > 0) parts.push(`同步删除 ${res.deletedFilesCount} 个本机文件`);
+      if (res.syncedPeers > 0) parts.push(`已通知对方设备同步删除`);
+      showToast(parts.join(' · '), 'success');
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -2163,6 +2342,9 @@ async function runSingleLosslessUpload(target, q, customUploadTarget) {
     updateQueueDom();
 
     const senderName = appState.isLocalHost ? appState.local?.self?.deviceName || '轻传设备' : guessBrowserDeviceName();
+    const syncKey = typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     let endpoint;
     let method;
     if (customUploadTarget) {
@@ -2174,6 +2356,7 @@ async function runSingleLosslessUpload(target, q, customUploadTarget) {
         path: targetPath,
         mtime: String(q.file.lastModified || Date.now()),
         overwrite: '0',
+        syncKey,
       });
       if (preHash) qs.set('sha256', preHash);
       endpoint = `${target.baseUrl}/api/v1/fs/upload?${qs.toString()}`;
@@ -2184,6 +2367,7 @@ async function runSingleLosslessUpload(target, q, customUploadTarget) {
         relPath: q.relPath,
         mtime: String(q.file.lastModified || Date.now()),
         senderName,
+        syncKey,
       });
       if (preHash) qs.set('sha256', preHash);
       endpoint = `${target.baseUrl}/api/v1/transfer/send?${qs.toString()}`;
@@ -2267,6 +2451,8 @@ async function runSingleLosslessUpload(target, q, customUploadTarget) {
       const logRes = await apiJson('/api/v1/local/transfer/log', {
         method: 'POST',
         body: JSON.stringify({
+          syncKey,
+          peerTransferId: resp.transferId || '',
           direction: 'sent',
           fileName: resp.fileName || resp.name || q.file.name,
           relPath: q.remoteRelPath,
@@ -2640,7 +2826,10 @@ function renderFilesView(root) {
   bindTargetBannerEvents(target);
   bindAndroidPermBannerEvent();
   if (fm.highlightPath) {
-    setTimeout(() => { appState.fm.highlightPath = ''; }, 2400);
+    requestAnimationFrame(() => {
+      document.querySelector('.file-row-highlight')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    setTimeout(() => { appState.fm.highlightPath = ''; }, 2800);
   }
 
   root.querySelectorAll('[data-root-id]').forEach((btn) => {
@@ -3073,17 +3262,36 @@ function renderHistoryView(root) {
 
   document.getElementById('btnOpenRecvDir')?.addEventListener('click', () => openSystemFolder(recvDir));
   document.getElementById('btnClearHistory')?.addEventListener('click', () => {
-    openConfirmModal({
-      title: '清空全部收发记录？',
-      message: '仅清空界面中的全部历史记录条目，不会删除本地已经保存的文件。',
-      confirmText: '清空记录',
-      onConfirm: async () => {
-        await apiJson('/api/v1/local/transfer/history', { method: 'DELETE' });
+    const defaultSyncDel = Boolean(appState.local?.self?.syncDeleteTransfers);
+    openModal(`
+      <div class="modal-head">
+        <div class="card-title">清空全部收发记录？</div>
+        <button class="icon-btn" data-close-modal>✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0;color:var(--text-secondary)">仅清空界面中的全部历史记录条目，不会删除本地已经保存的文件。</p>
+        <label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--border);cursor:pointer;font-size:13px">
+          <input type="checkbox" id="chkClearSyncPeers" class="file-check" style="margin-top:2px" ${defaultSyncDel ? 'checked' : ''} />
+          <span><strong>双端同步清空</strong>：同时清除已配对在线设备上与本机往来的传输记录（不删对方本地文件）</span>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary" data-close-modal>取消</button>
+        <button class="btn btn-danger" id="btnConfirmClearHistory">清空全部</button>
+      </div>`);
+    document.getElementById('btnConfirmClearHistory')?.addEventListener('click', async () => {
+      const syncPeers = document.getElementById('chkClearSyncPeers')?.checked ? '1' : '0';
+      try {
+        const res = await apiJson(`/api/v1/local/transfer/history?syncPeers=${syncPeers}`, { method: 'DELETE' });
         appState.selectedTransferIds.clear();
         appState.historySelectMode = false;
+        appState.queueSelectMode = false;
+        closeModal();
         await loadLocalState();
-        showToast('已清空记录列表');
-      },
+        showToast(res.syncedPeers > 0 ? '已清空记录并同步清理对方记录' : '已清空记录列表', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
     });
   });
 }
@@ -3696,7 +3904,7 @@ function renderChatView(root) {
               <strong style="font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(activeDialog.name)}</strong>
               <span class="pill pill-neutral" style="font-size:11px;padding:1px 7px">${ch.messages.length} 条记录</span>
             </div>
-            <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(ch.activeFolderPath || activeDialog.folderPath || '')}">
+            <div class="chat-head-folder-line" style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(ch.activeFolderPath || activeDialog.folderPath || '')}">
               独立文件夹：${escapeHtml(ch.activeFolderPath || activeDialog.folderPath || '')}
             </div>
           </div>
@@ -3910,6 +4118,22 @@ function renderChatView(root) {
       ta.style.height = `${Math.min(150, Math.max(44, ta.scrollHeight))}px`;
     };
     autoResize();
+    ta.addEventListener('focus', () => {
+      if (window.innerWidth <= 860) {
+        document.body.classList.add('keyboard-open');
+        setTimeout(() => {
+          scrollChatToBottom();
+          ta.scrollIntoView({ block: 'nearest' });
+        }, 260);
+      }
+    });
+    ta.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (document.activeElement?.id !== 'chatComposerInput') {
+          document.body.classList.remove('keyboard-open');
+        }
+      }, 150);
+    });
     ta.addEventListener('input', () => {
       appState.chat.draftByChat[activeDialog.id] = ta.value;
       autoResize();
@@ -4269,6 +4493,17 @@ function renderSettingsView(root) {
         </label>
       </div>
 
+      <div class="toggle-row">
+        <div>
+          <div style="font-weight:600">删除传输记录时双端同步删除</div>
+          <div style="font-size:12.5px;color:var(--text-secondary)">开启后，在任意一端删除或清空传输记录将同步通知对方删除对应记录（仅删记录不删对方文件）；关闭则仅删除本机记录</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="chkSyncDeleteTransfers" ${self.syncDeleteTransfers ? 'checked' : ''} />
+          <span class="switch-slider"></span>
+        </label>
+      </div>
+
       ${isWin
         ? `<div class="toggle-row">
             <div>
@@ -4420,14 +4655,14 @@ function renderSettingsView(root) {
           <h3 class="card-title">关于 轻传 AirLink</h3>
           <p class="card-subtitle">轻量、开源、零压缩的跨端局域网与热点无损互传软件</p>
         </div>
-        <span class="pill pill-accent">v${escapeHtml(self.version || '1.6.0')}</span>
+        <span class="pill pill-accent">v${escapeHtml(self.version || '1.7.0')}</span>
       </div>
       <div class="toggle-row">
         <div>
           <div style="font-weight:600">当前软件版本</div>
           <div style="font-size:12.5px;color:var(--text-secondary)">${isWin ? 'Windows 独立桌面版' : 'Android 原生客户端'} · 协议版本 airlink-v1</div>
         </div>
-        <span style="font-family:var(--font-mono);font-weight:650">v${escapeHtml(self.version || '1.6.0')}</span>
+        <span style="font-family:var(--font-mono);font-weight:650">v${escapeHtml(self.version || '1.7.0')}</span>
       </div>
       <div class="toggle-row" style="flex-wrap:wrap">
         <div style="min-width:0;flex:1 1 220px">
@@ -4457,6 +4692,12 @@ function renderSettingsView(root) {
     await apiJson('/api/v1/local/settings', { method: 'POST', body: JSON.stringify({ allowWrite: e.target.checked }) });
     await loadLocalState();
     showToast(e.target.checked ? '已允许已授权设备修改文件' : '已切换为全局只读保护模式');
+  });
+
+  document.getElementById('chkSyncDeleteTransfers')?.addEventListener('change', async (e) => {
+    await apiJson('/api/v1/local/settings', { method: 'POST', body: JSON.stringify({ syncDeleteTransfers: e.target.checked }) });
+    await loadLocalState();
+    showToast(e.target.checked ? '已开启传输记录双端同步删除' : '已关闭双端同步删除（仅删除当前操作端记录）', 'success');
   });
 
   document.getElementById('chkExposeDrives')?.addEventListener('change', async (e) => {
@@ -5313,6 +5554,7 @@ async function openInstalledAppsModal({ mode = 'transfer', targetPeer = null, ch
   const state = {
     apps: [],
     loading: true,
+    permissionLimited: false,
     error: '',
     includeSystem: false,
     search: '',
@@ -5387,7 +5629,19 @@ async function openInstalledAppsModal({ mode = 'transfer', targetPeer = null, ch
         </div>
         <button class="icon-btn" data-close-modal>✕</button>
       </div>
-      <div class="modal-body">
+      <div class="modal-body" id="appPickerModalBody">
+        ${state.permissionLimited && !state.loading
+          ? `<div class="perm-warn-banner" style="margin-bottom:10px">
+              <div>
+                <strong>系统限制了「读取应用列表」权限</strong>：${isPull ? '请在手机端授予轻传「获取应用列表」权限后重试。' : '当前手机系统仅返回本应用，点击右侧一键请求权限或在系统权限管理中开启「获取应用列表」即可读取全部已安装应用。'}
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                ${!isPull ? `<button class="btn btn-primary btn-sm" id="appPickerReqPermBtn">一键请求权限</button>` : ''}
+                ${!isPull ? `<button class="btn btn-secondary btn-sm" id="appPickerOpenSysPermBtn">打开权限设置</button>` : ''}
+                <button class="btn btn-secondary btn-sm" id="appPickerReloadBtn">刷新列表</button>
+              </div>
+            </div>`
+          : ''}
         <div class="app-picker-controls">
           <input id="appPickerSearch" class="input" placeholder="搜索应用名称或包名..." value="${escapeHtml(state.search)}" style="flex:1;min-width:150px;padding:6px 10px;font-size:13px" />
           <select id="appPickerSort" class="select" style="width:auto;padding:6px 8px;font-size:12.5px">
@@ -5424,6 +5678,20 @@ async function openInstalledAppsModal({ mode = 'transfer', targetPeer = null, ch
         again.setSelectionRange(again.value.length, again.value.length);
       }
     });
+
+    document.getElementById('appPickerReqPermBtn')?.addEventListener('click', async () => {
+      try {
+        await apiJson('/api/v1/local/system/request-app-list-perm', { method: 'POST' });
+        showToast('请在弹出的系统窗口中选择“允许”，若未弹窗请点「打开权限设置」', 'info');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+    document.getElementById('appPickerOpenSysPermBtn')?.addEventListener('click', () => {
+      apiJson('/api/v1/local/system/open-app-settings', { method: 'POST' }).catch(() => {});
+      showToast('请在「权限 -> 获取应用列表」中设为允许，返回后自动刷新', 'info');
+    });
+    document.getElementById('appPickerReloadBtn')?.addEventListener('click', () => fetchApps());
 
     document.getElementById('appPickerSort')?.addEventListener('change', (e) => {
       state.sortBy = e.target.value;
@@ -5555,6 +5823,7 @@ async function openInstalledAppsModal({ mode = 'transfer', targetPeer = null, ch
           })
         : await apiJson(`/api/v1/local/apps/list${qs}`);
       state.apps = data.apps || [];
+      state.permissionLimited = Boolean(data.permissionLimited) || state.apps.length <= 1;
       state.loading = false;
       renderModal();
     } catch (err) {
@@ -5570,6 +5839,11 @@ async function openInstalledAppsModal({ mode = 'transfer', targetPeer = null, ch
     }
   };
 
+  window.__airlinkOnAppListPermResult = () => {
+    if (document.getElementById('appPickerModalBody')) {
+      fetchApps();
+    }
+  };
   fetchApps();
 }
 
